@@ -1548,6 +1548,12 @@ function DetailDialog() {
     children: detail
       ? jsxs(DialogContent, {
           fitContent: true,
+          // The width goes on the dialog's own shell. With fitContent the shell is `fixed left-1/2
+          // w-auto`, whose shrink-to-fit width stops at the space right of `left: 50%`, half the
+          // window, and its body grid (`minmax(0,1fr)`) never widens it. A width set on a box inside
+          // therefore runs past the shell's right edge. Inline, since the app's CSS holds only the
+          // classes its own source uses; the shell's `max-w-[92vw]` still caps it.
+          style: { width: 'min(1100px, 92vw)' },
           'aria-describedby': undefined,
           children: [
             jsx(DialogTitle, { className: 'ig-detail-title', children: `Run ${detail.id}` }),
@@ -2025,7 +2031,7 @@ const CSS = `
 .ig-hist-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--ui-text-secondary)}
 .ig-hist-row.is-failed .ig-hist-text{color:var(--ui-text-tertiary)}
 .ig-detail-title{font-size:13px;font-weight:600;font-family:var(--font-mono)}
-.ig-detail{width:min(1100px,86vw);max-height:78vh;overflow:auto;display:flex;flex-direction:column;gap:12px;color:var(--ui-text-primary);font-size:12px}
+.ig-detail{min-width:0;display:flex;flex-direction:column;gap:12px;color:var(--ui-text-primary);font-size:12px}
 .ig-detail-top{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}
 .ig-detail-top>*{flex:1 1 340px;min-width:0}
 .ig-detail-image{display:flex;flex-direction:column;gap:8px;align-items:flex-start}

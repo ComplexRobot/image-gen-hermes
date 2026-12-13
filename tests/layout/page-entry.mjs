@@ -558,11 +558,27 @@ H.probe = {
   dialog: () => {
     const d = document.querySelector('[role=dialog]')
     if (!d) return null
-    // Content wider than the dialog: the widest descendant's overflow past the dialog's right edge.
-    const right = d.getBoundingClientRect().right
+    // Content wider than the dialog: how far any descendant reaches past the dialog's left or right
+    // edge, and the worst offenders. Element boxes are measured whether or not an ancestor clips or
+    // scrolls them, so content cut off by the dialog's body counts; text inside a log box that
+    // scrolls is not an element and so does not count.
+    const box = d.getBoundingClientRect()
     let overflowX = 0
-    for (const el of d.querySelectorAll('*')) overflowX = Math.max(overflowX, Math.round(el.getBoundingClientRect().right - right))
-    return { text: d.innerText.slice(0, 20000), imgs: [...d.querySelectorAll('img')].filter(i => i.complete && i.naturalWidth > 0).length, rect: rectOf(d), overflowX }
+    let overflowLeft = 0
+    const offenders = []
+    for (const el of d.querySelectorAll('*')) {
+      const r = el.getBoundingClientRect()
+      if (!r.width && !r.height) continue
+      const right = Math.round(r.right - box.right)
+      const left = Math.round(box.left - r.left)
+      overflowX = Math.max(overflowX, right)
+      overflowLeft = Math.max(overflowLeft, left)
+      if (right > 4 || left > 4) offenders.push({ el: `${el.tagName.toLowerCase()}${el.className && typeof el.className === 'string' ? '.' + el.className.trim().split(/\s+/).slice(0, 2).join('.') : ''}`, right, left })
+    }
+    offenders.sort((a, b) => Math.max(b.right, b.left) - Math.max(a.right, a.left))
+    const detail = d.querySelector('[data-ig="history-detail"]')
+    const widths = { viewport: window.innerWidth, dialog: Math.round(box.width), body: d.firstElementChild ? Math.round(d.firstElementChild.getBoundingClientRect().width) : null, detail: detail ? Math.round(detail.getBoundingClientRect().width) : null }
+    return { text: d.innerText.slice(0, 20000), imgs: [...d.querySelectorAll('img')].filter(i => i.complete && i.naturalWidth > 0).length, rect: rectOf(d), overflowX, overflowLeft, offenders: offenders.slice(0, 5), widths }
   },
   scroller: () => {
     // The scroll box that holds the view, if its content is taller than the box.

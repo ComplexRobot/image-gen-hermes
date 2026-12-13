@@ -700,7 +700,10 @@ function scenarios(ctx) {
           6000
         )
         notes.push(`detail view ${d.rect.w}x${d.rect.h}, ${d.imgs} image, ${d.text.length} chars of text`)
-        if (d.overflowX > 4) notes.push(`WARNING: content reaches ${d.overflowX}px past the dialog's right edge (clipped or scrolled sideways)`)
+        notes.push(`widths: ${J(d.widths)}`)
+        if (d.overflowX > 4 || d.overflowLeft > 4) {
+          throw new Error(`content reaches past the dialog's edges: ${d.overflowX}px right, ${d.overflowLeft}px left; widest: ${d.offenders.map(o => `${o.el} +${Math.max(o.right, o.left)}px`).join(', ')}`)
+        }
       }
     },
     {
