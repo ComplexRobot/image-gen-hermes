@@ -26,13 +26,15 @@ What it checks:
   re-exports, comments stripped).
 - The default export registers with the mocked `ctx` and `host`, whose member names are read from
   `contrib/plugin.ts` and `sdk/index.ts`; reading a member the real objects lack is reported.
-- A title-bar tool `{id, label, icon, onSelect}` in `titleBar.tools.right` (the areas
-  `app/contrib/panes.tsx` reads; the `TITLEBAR_AREAS` values are accepted too), and a command in
-  `PALETTE_AREA`.
-- The tool and the command open the same workspace tab through `host.openWorkspace`, and the
-  view renders in jsdom against the fake backend calling only the contract routes.
-- With `host.openWorkspace` absent, both open a page registered in `ROUTES_AREA` at `/image-gen`,
-  and that page renders.
+- No title-bar tool. A row in `SIDEBAR_NAV_AREA` (`sidebar.nav`, data `{codicon, label, path}`), a
+  page in `ROUTES_AREA` at `/image-gen`, and a command in `PALETTE_AREA` that opens that page with
+  `host.navigate`; no workspace tab is opened. Dispose removes the row, the page and the command.
+- The page renders in jsdom against the fake backend calling only the contract routes.
+- The form: a stored `form` (prompt, shape, quality, background) comes back on register, an old
+  shape name as its ratio and unknown values as the defaults; typing and each picker are saved at
+  once; the shape picker holds the fifteen ratios in the groups Square, Landscape and Portrait, its
+  sentence changes with it and never enters the prompt, and Generate posts the ratio. jsdom has no
+  IndexedDB, so an added input image shows, nothing fails and the image is not kept.
 - The view, mounted in jsdom and driven by its own buttons: the history asks for
   `/history?limit=20`, shows 20 runs and a Show more button that asks for the next 20 with
   `before` and goes away on the last page, and goes back to the newest page after a run; on

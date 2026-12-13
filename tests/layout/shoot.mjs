@@ -425,10 +425,10 @@ async function load(page, url, { fresh = true, query = '' } = {}) {
   if (ready !== true) throw new Error(`the page failed to load the plugin: ${await page.evaluate('window.__harness.errors.join(" | ")')}`)
 }
 
-// Click the plugin's title-bar button in the stand-in title bar, then wait for its view.
+// Click the plugin's entry in the stand-in sidebar, then wait for its page.
 async function openView(page, notes) {
-  const btn = await page.evaluate(`(() => { const b = document.querySelector('[data-harness-tool]'); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
-  if (!btn) throw new Error('the stand-in title bar has no button from the plugin')
+  const btn = await page.evaluate(`(() => { const b = document.querySelector('[data-harness-nav]'); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+  if (!btn) throw new Error('the stand-in sidebar has no entry from the plugin')
   await page.click(btn)
   await page.waitFor('the view to open', `window.__harness.workspace()`, 5000)
   await settle(page)
@@ -502,6 +502,111 @@ async function viewReady(page) {
   await page.waitFor('the view to show its sections', `${P('bars()')}.sections.length === 6`, 5000)
 }
 
+// The form a user fills in: the prompt, the shape, quality and background pickers, and the input
+// images by name (only those whose picture has loaded).
+const FORM_STATE = `(() => {
+  const sec = k => document.querySelector('[data-harness-workspace] [data-section="' + k + '"]')
+  const p = sec('prompt')
+  const imgs = [...(sec('inputs')?.querySelectorAll('[data-ig="input"] img') ?? [])]
+  return {
+    prompt: p?.querySelector('textarea')?.value ?? null,
+    shape: p?.querySelector('[data-ig="aspect"] [data-slot="select-value"]')?.textContent.trim() ?? null,
+    quality: p?.querySelector('[data-ig="quality"] [aria-pressed="true"]')?.textContent.trim() ?? null,
+    background: p?.querySelector('[data-ig="background"] [aria-pressed="true"]')?.textContent.trim() ?? null,
+    inputs: imgs.filter(i => i.complete && i.naturalWidth > 0).map(i => i.alt).join(', ') || 'none'
+  }
+})()`
+const formState = page => page.evaluate(FORM_STATE)
+
+// The open list of the shape picker: its groups with their labels and options, and its box.
+const OPEN_SHAPES = `(() => {
+  const list = [...document.querySelectorAll('[role=listbox]')].find(l => !l.hidden && l.getBoundingClientRect().height > 0)
+  if (!list) return null
+  const r = list.getBoundingClientRect()
+  return {
+    groups: [...list.querySelectorAll('[role=group]')].map(g => ({ label: g.firstElementChild?.textContent.trim(), options: [...g.querySelectorAll('[role=option]')].map(o => o.textContent.trim()) })),
+    rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+  }
+})()`
+const SHAPE_GROUPS = [
+  { label: 'Square', options: ['1:1'] },
+  { label: 'Landscape', options: ['5:4', '4:3', '3:2', '16:10', '16:9', '2:1', '21:9', '3:1'] },
+  { label: 'Portrait', options: ['4:5', '3:4', '2:3', '9:16', '1:2', '1:3'] }
+]
+
+// Center of an element in the view, scrolled into view first; null when it is missing.
+const centerIn = (page, selector) =>
+  page.evaluate(`(() => { const el = document.querySelector(${J(selector)}); if (!el) return null; el.scrollIntoView({ block: 'nearest' }); const r = el.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`)
+
+// Open the shape picker with a click on it and wait for its list.
+async function openShapes(page) {
+  const trigger = await centerIn(page, '[data-harness-workspace] [data-section="prompt"] [data-ig="aspect"] [role=combobox]')
+  if (!trigger) throw new Error('no shape picker in the prompt section')
+  await page.click(trigger)
+  return page.waitFor('the open list of shapes', OPEN_SHAPES, 3000)
+}
+
+// Fill the form as a user does: type the prompt, pick a shape from the list, press quality and
+// background, and add input images through the section's file input.
+async function fillForm(page, { prompt, shape, quality, background, files }) {
+  await page.click(await page.evaluate(P("point('textarea')")))
+  await page.send('Input.insertText', { text: prompt })
+  await openShapes(page)
+  const option = await page.evaluate(
+    `(() => { const o = [...document.querySelectorAll('[role=listbox]:not([hidden]) [role=option]')].find(x => x.textContent.trim() === ${J(shape)}); if (!o) return null; o.scrollIntoView({ block: 'nearest' }); const r = o.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`
+  )
+  if (!option) throw new Error(`no ${shape} in the shape list`)
+  await page.click(option)
+  await page.waitFor(`the shape picker to show ${shape}`, `${FORM_STATE}.shape === ${J(shape)}`, 3000)
+  for (const [ig, label] of [['quality', quality], ['background', background]]) {
+    const b = await page.evaluate(
+      `(() => { const b = [...document.querySelectorAll('[data-harness-workspace] [data-ig=${J(ig)}] button')].find(x => x.textContent.trim() === ${J(label)}); if (!b) return null; b.scrollIntoView({ block: 'nearest' }); const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`
+    )
+    if (!b) throw new Error(`no ${label} button in the ${ig} picker`)
+    await page.click(b)
+    await page.waitFor(`${ig} ${label} to be picked`, `${FORM_STATE}.${ig} === ${J(label)}`, 3000)
+  }
+  const input = await page.evaluate(P('fileInput()'), { returnByValue: false })
+  if (!input.objectId) throw new Error('no file input in the input section')
+  await page.send('DOM.setFileInputFiles', { files, objectId: input.objectId })
+  await page.waitFor(`${files.length} input images to show`, `${FORM_STATE}.inputs.split(', ').length === ${files.length}`, 5000)
+}
+
+// The list of kept input images in the plugin's IndexedDB database, or null when it has none. The
+// database is opened only when it exists, so a check never creates it.
+const KEPT_INPUTS = `(async () => {
+  if (!(await indexedDB.databases()).some(d => d.name === 'hermes.plugin.image-gen')) return null
+  return await new Promise(resolve => {
+    const r = indexedDB.open('hermes.plugin.image-gen')
+    r.onerror = () => resolve(null)
+    r.onsuccess = () => {
+      const db = r.result
+      try {
+        const t = db.transaction('inputs', 'readonly')
+        const g = t.objectStore('inputs').get('order')
+        t.oncomplete = () => (db.close(), resolve(g.result ?? null))
+        t.onerror = () => (db.close(), resolve(null))
+      } catch {
+        db.close()
+        resolve(null)
+      }
+    }
+  })
+})()`
+
+// The form must come back as it was saved; the images arrive from the database a moment later.
+async function compareForm(page, expected, notes, when) {
+  const got = await page.waitFor(`the form to come back ${when}`, `(() => { const f = ${FORM_STATE}; return JSON.stringify(f) === ${J(JSON.stringify(expected))} && f })()`, 6000).catch(() => null)
+  const now = got || (await formState(page))
+  const lost = []
+  for (const [k, label] of [['prompt', 'prompt'], ['shape', 'shape'], ['quality', 'quality'], ['background', 'background'], ['inputs', 'input images']]) {
+    const ok = expected[k] === now[k]
+    notes.push(`${when}: ${label} ${ok ? 'came back' : 'LOST'} (saved ${J(expected[k])}, now ${J(now[k])})`)
+    if (!ok) lost.push(label)
+  }
+  if (lost.length) throw new Error(`${when}: not restored: ${lost.join(', ')}`)
+}
+
 function scenarios(ctx) {
   const { url, inputFiles } = ctx
   return [
@@ -510,14 +615,19 @@ function scenarios(ctx) {
       async run(page, notes) {
         await load(page, url)
         const s = await openView(page, notes)
-        // The palette command opens the same tab: the view must stay one tab.
+        // The palette command opens the same page: the view must stay one page, opened from the
+        // sidebar entry, with no title-bar button and no workspace tab.
         await page.evaluate('window.__harness.openViaPalette()')
-        await sleep(200)
+        await page.waitFor('the palette to leave the page open', `window.__harness.navigated.length >= 2`, 3000)
         const ws = await page.evaluate('window.__harness.workspace()')
         const tabs = await page.evaluate(`document.querySelectorAll('[data-harness-tab]').length`)
-        notes.push(`title-bar button then palette command: ${tabs - 1} plugin tab, workspace ${J(ws)}`)
+        const entry = await page.evaluate(`(() => { const b = document.querySelector('[data-harness-nav]'); return b ? { path: b.getAttribute('data-harness-nav'), label: b.textContent.trim(), icon: b.querySelector('[data-codicon]')?.getAttribute('data-codicon') ?? null } : null })()`)
+        const extra = await page.evaluate(`({ tools: document.querySelectorAll('[data-harness-tool]').length, workspaceTabs: window.__harness.opened.length, navigated: window.__harness.navigated })`)
+        notes.push(`sidebar entry ${J(entry)}; sidebar entry then palette command: ${tabs - 1} plugin page, workspace ${J(ws)}, navigated ${J(extra.navigated)}, title-bar buttons ${extra.tools}, workspace tabs opened ${extra.workspaceTabs}`)
         await settle(page)
         if (s.list.length !== 6) throw new Error(`expected six sections, found ${s.list.length}`)
+        if (ws?.route !== '/image-gen' || entry?.path !== '/image-gen' || entry?.label !== 'Image Gen') throw new Error('the sidebar entry and the palette should open the page at /image-gen')
+        if (extra.tools || extra.workspaceTabs) throw new Error('the plugin should register no title-bar button and open no workspace tab')
       }
     },
     {
@@ -816,7 +926,7 @@ function scenarios(ctx) {
         await load(page, url, { query: '&noWorkspace=1' })
         await openView(page, notes)
         const ws = await page.evaluate('window.__harness.workspace()')
-        notes.push(`without host.openWorkspace the title-bar button opened ${J(ws)}`)
+        notes.push(`without host.openWorkspace the sidebar entry opened ${J(ws)}`)
         if (!ws?.route) throw new Error('no route page opened')
       }
     },
@@ -1008,6 +1118,14 @@ function scenarios(ctx) {
         const grip = await page.evaluate(P(`point('resize', 'api')`))
         await page.drag(grip, { x: grip.x - 120, y: grip.y + 110 }, 20)
         await page.waitFor('the api section to change size', `(() => { const r = ${headOf('api')}.rect; return Math.abs(r.h - ${r0.h}) > 40 || Math.abs(r.w - ${r0.w}) > 40 })()`, 3000)
+        // The form: a typed prompt, a picked shape, quality and background, and two input images.
+        const want = { prompt: 'A lighthouse on a cliff at dusk, watercolor.', shape: '16:9', quality: 'Low', background: 'Transparent', files: inputFiles.slice(0, 2) }
+        await fillForm(page, want)
+        const kept = await page.waitFor('the two input images in the browser database', `(async () => { const o = await ${KEPT_INPUTS}; return Array.isArray(o) && o.length === 2 && o })()`, 8000)
+        const form = await formState(page)
+        const savedForm = await page.evaluate(`localStorage.getItem('hermes.plugin.image-gen.form')`)
+        ctx.persistedForm = form
+        notes.push(`filled the form: ${J(form)}; storage form ${savedForm}; database keeps ${kept.length} images`)
         let toggled = true
         try {
           await hideBars(page)
@@ -1036,6 +1154,7 @@ function scenarios(ctx) {
         await viewReady(page)
         await page.frames()
         compareArrangement(ctx.persisted, await arrangement(page, 'api'), notes, 'after a page reload')
+        await compareForm(page, ctx.persistedForm, notes, 'after a page reload')
       }
     },
     {
@@ -1052,6 +1171,28 @@ function scenarios(ctx) {
         await viewReady(page)
         await page.frames()
         compareArrangement(ctx.persisted, await arrangement(page, 'api'), notes, 'after a restart')
+        await compareForm(page, ctx.persistedForm, notes, 'after a restart')
+        await page.evaluate(P('scrollTop()'))
+      }
+    },
+    // The shape picker open: the fifteen ratios in three groups, Square, Landscape and Portrait.
+    {
+      name: 'shape-picker-open',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const sentence = () => page.evaluate(`document.querySelector('[data-harness-workspace] [data-ig="aspect-sentence"] code')?.textContent.trim() ?? null`)
+        notes.push(`picked ${J((await formState(page)).shape)}, suggested ${J(await sentence())}`)
+        const list = await openShapes(page)
+        notes.push(`open list ${list.rect.w}x${list.rect.h}: ${list.groups.map(g => `${g.label} ${g.options.join(' ')}`).join('; ')}`)
+        if (J(list.groups) !== J(SHAPE_GROUPS)) throw new Error(`the list should hold ${J(SHAPE_GROUPS)}`)
+        const prompt = await page.evaluate(P("point('section', 'prompt')"))
+        const x = Math.max(0, Math.min(prompt.rect.x, list.rect.x) - 12)
+        const y = Math.max(0, Math.min(prompt.rect.y, list.rect.y) - 12)
+        const right = Math.max(prompt.rect.x + prompt.rect.w, list.rect.x + list.rect.w) + 12
+        const bottom = Math.max(prompt.rect.y + prompt.rect.h, list.rect.y + list.rect.h) + 12
+        return { clip: { x, y, width: right - x, height: bottom - y }, hold: { pointer: { x: 110, y: opt.height - 12 }, ready: OPEN_SHAPES } }
       }
     }
   ]

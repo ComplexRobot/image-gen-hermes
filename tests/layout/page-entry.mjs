@@ -3,9 +3,9 @@
 // modules the build provides, and the plugin's `@hermes/plugin-sdk` import resolves to a shim that
 // re-exports globalThis.__HERMES_PLUGIN_SDK__ under the real export names, as the app's loader does.
 //
-// The page draws a stand-in Hermes window (title bar with the plugin's title-bar tools, a session
-// sidebar, a tab strip and the main workspace zone), mounts the plugin's view where
-// host.openWorkspace (or a route page) puts it, and answers ctx.rest from the fake backend.
+// The page draws a stand-in Hermes window (title bar with any title-bar tools, a session sidebar
+// with the plugins' sidebar entries, a tab strip and the main workspace zone), mounts the plugin's
+// view where its route page (or host.openWorkspace) puts it, and answers ctx.rest from the fake backend.
 // window.__harness exposes state and a probe that shoot.mjs drives over the DevTools protocol.
 //
 // URL parameters: theme=light, noWorkspace=1 (an app without host.openWorkspace), backend=auto,
@@ -26,6 +26,15 @@ document.documentElement.classList.toggle('dark', params.get('theme') !== 'light
 for (const [k, v] of Object.entries(surface.theme || {})) document.documentElement.style.setProperty(k, v)
 // fresh=1: start from empty plugin storage (the layout script omits it to test persistence).
 if (params.get('fresh') === '1') localStorage.clear()
+// fresh=1 also empties the plugin's own IndexedDB database (its kept input images), before the
+// plugin loads; without fresh=1 the database stays, as it does across a restart of the app.
+const freshDatabase =
+  params.get('fresh') === '1' && typeof indexedDB !== 'undefined'
+    ? new Promise(resolve => {
+        const r = indexedDB.deleteDatabase(`hermes.plugin.${PLUGIN_ID}`)
+        r.onsuccess = r.onerror = r.onblocked = () => resolve()
+      })
+    : Promise.resolve()
 
 const H = (window.__harness = {
   ready: false,
@@ -306,11 +315,29 @@ function SettingsArea() {
   })
 }
 
+// The app's sidebar: its own rows, then one row per `sidebar.nav` contribution, which navigates to
+// the row's path and lights up while that page is open (app/chat/sidebar/index.tsx).
 function Sidebar() {
   const rows = ['Character sheet ideas', 'Fix the cron job', 'Weekly summary', 'Image prompt drafts']
+  const contribs = useStore($contribs)
+  const route = useStore($route)
+  const nav = contribs.filter(c => c.area === surface.constants.SIDEBAR_NAV_AREA && c.data?.path?.startsWith('/') && c.data?.label)
   return jsxs('aside', {
     className: 'flex w-56 shrink-0 flex-col gap-0.5 border-r border-(--ui-stroke-tertiary) bg-(--ui-bg-sidebar) p-2 text-xs',
     children: [
+      ...nav.map(c =>
+        jsxs(
+          'button',
+          {
+            type: 'button',
+            'data-harness-nav': c.data.path,
+            className: `flex items-center gap-2 rounded-[4px] px-2 py-1 text-left ${route === c.data.path ? 'bg-(--ui-row-hover-background) text-(--ui-text-primary)' : 'text-(--ui-text-secondary)'} hover:bg-(--ui-control-hover-background)`,
+            onClick: () => hostImpl.navigate(c.data.path),
+            children: [jsx(Codicon, { name: c.data.codicon || 'plug' }, 'i'), jsx('span', { children: c.data.label }, 'l')]
+          },
+          c.id
+        )
+      ),
       jsx('div', { className: 'px-2 py-1 text-[0.6875rem] text-(--ui-text-tertiary)', children: 'Sessions' }),
       ...rows.map((r, i) => jsx('div', { className: 'truncate rounded-[4px] px-2 py-1 text-(--ui-text-secondary)', children: r }, i))
     ]
@@ -672,10 +699,10 @@ H.probe = {
   }
 }
 
-H.openViaTitlebar = () => {
-  const tool = $contribs.get().find(c => toolAreas.includes(c.area) && c.data?.onSelect)
-  if (!tool) throw new Error('no title-bar tool registered')
-  tool.data.onSelect()
+H.openViaNav = () => {
+  const nav = $contribs.get().find(c => c.area === surface.constants.SIDEBAR_NAV_AREA && c.data?.path)
+  if (!nav) throw new Error('no sidebar entry registered')
+  hostImpl.navigate(nav.data.path)
 }
 H.openViaPalette = () => {
   const cmd = $contribs.get().find(c => c.area === surface.constants.PALETTE_AREA && c.data?.run)
@@ -705,6 +732,7 @@ createRoot(document.getElementById('root')).render(jsx(Shell, {}))
 ;(async () => {
   try {
     // Imported only now, after the SDK namespace is installed, as the app's loader does.
+    await freshDatabase
     const { default: plugin } = await import('harness:plugin')
     if (!plugin || typeof plugin.register !== 'function') throw new Error('the plugin has no valid default HermesPlugin export')
     H.pluginId = plugin.id

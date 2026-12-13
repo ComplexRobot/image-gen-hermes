@@ -6,8 +6,8 @@
 //
 // It loads the plugin the way the app's runtime loader does (import allowlist, specifier rewrite
 // to shim modules built from the SDK's real export names), registers it against a mocked
-// ctx/host whose member names also come from the real SDK, and checks the title-bar tool and the
-// palette command, what they open, the route-page fallback, and that the view renders in jsdom
+// ctx/host whose member names also come from the real SDK, and checks the sidebar entry, the page
+// route and the palette command, that dispose removes them, and that the page renders in jsdom
 // against the fake backend. Exit code 0 when every check passes, 1 otherwise.
 import fs from 'node:fs'
 import os from 'node:os'
@@ -212,11 +212,19 @@ function makeCtx(backend) {
     source: `plugin:${plugin.id}`,
     register: c => {
       ctx.contributions.push(c)
-      return track(() => {})
+      return track(() => {
+        const i = ctx.contributions.indexOf(c)
+        if (i >= 0) ctx.contributions.splice(i, 1)
+      })
     },
     registerMany: cs => {
       cs.forEach(c => ctx.contributions.push(c))
-      return track(() => {})
+      return track(() => {
+        for (const c of cs) {
+          const i = ctx.contributions.indexOf(c)
+          if (i >= 0) ctx.contributions.splice(i, 1)
+        }
+      })
     },
     // Like contrib/plugin.ts: the page becomes a registry entry, and the returned disposer (also
     // tracked for unload) removes it. Removing twice is harmless.
@@ -354,7 +362,8 @@ async function renderInDom(name, renderFn, backend) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// 4. pass A: the app has host.openWorkspace
+// 4. pass A: registration, the palette command, the page and dispose. host.openWorkspace is
+//    present, and the plugin must not use it.
 
 {
   const backend = createFakeBackend({ mode: 'auto', autoMs: 50 })
@@ -372,20 +381,29 @@ async function renderInDom(name, renderFn, backend) {
   await settle(20)
   check('register(ctx) runs without errors', !threw && uncaught.length === before, threw ? String(threw.stack || threw).split('\n').slice(0, 2).join(' | ') : uncaught.slice(before)[0] || `${ctx.contributions.length} contributions`)
 
-  // The app draws TitlebarTool data from titleBar.tools.<side> (app/contrib/panes.tsx). TITLEBAR_AREAS
-  // are accepted too, with a note, since the SDK doc names them for title-bar tools.
+  // Image Gen is a full page: a routes-area page at /image-gen and a sidebar.nav row with a codicon,
+  // a label and the same path (app/routes.ts, SidebarNavContribution), opened also by the palette.
+  // No title-bar tool: in the classic layout the app draws right-side tools under the pane header's
+  // window-drag strip, which swallows their clicks.
   const toolAreas = surface.titlebarToolAreas
   const slotAreas = Object.values(surface.constants.TITLEBAR_AREAS)
-  const tools = [...ctx.contributions.filter(c => toolAreas.includes(c.area)), ...ctx.contributions.filter(c => slotAreas.includes(c.area))]
-  const tool = tools[0]
-  if (tool && slotAreas.includes(tool.area)) {
-    warnings.push(`the title-bar tool is in ${tool.area}, a render slot; the app draws TitlebarTool data only from ${toolAreas.join(' / ')} (app/contrib/panes.tsx)`)
-  }
-  const t = tool?.data || {}
+  const tools = ctx.contributions.filter(c => toolAreas.includes(c.area) || slotAreas.includes(c.area))
+  check('registers no title-bar tool', tools.length === 0, tools.map(c => `${c.id} in ${c.area}`).join(', '))
+  const NAV_AREA = surface.constants.SIDEBAR_NAV_AREA
+  const navs = ctx.contributions.filter(c => c.area === NAV_AREA)
+  const nav = navs[0]
+  const n = nav?.data || {}
   check(
-    'title-bar tool registers as a TitlebarTool',
-    tool && typeof t.id === 'string' && typeof t.label === 'string' && t.label.trim() && t.icon != null && isNode(t.icon) && typeof t.onSelect === 'function',
-    tool ? `area ${tool.area}, id ${JSON.stringify(t.id)}, label ${JSON.stringify(t.label)}, icon ${t.icon ? 'set' : 'missing'}, onSelect ${typeof t.onSelect}` : `no contribution in ${[...toolAreas, ...slotAreas].join(' / ')}`
+    'sidebar entry registers in the sidebar nav area with a codicon, the plugin name and the page path',
+    NAV_AREA === 'sidebar.nav' && navs.length === 1 && typeof n.codicon === 'string' && n.codicon && n.label === 'Image Gen' && n.path === EXPECTED_ROUTE,
+    nav ? `area ${nav.area}, data ${JSON.stringify(n)}` : `no contribution in ${NAV_AREA}`
+  )
+  const pagesInRoutes = ctx.contributions.filter(c => c.area === surface.constants.ROUTES_AREA)
+  const route = pagesInRoutes[0]
+  check(
+    'the page registers in the routes area at /image-gen with a render function',
+    pagesInRoutes.length === 1 && route.data?.path === EXPECTED_ROUTE && typeof route.render === 'function',
+    `routes ${JSON.stringify(pagesInRoutes.map(c => ({ id: c.id, path: c.data?.path, title: c.title, render: typeof c.render })))}`
   )
   const cmds = ctx.contributions.filter(c => c.area === surface.constants.PALETTE_AREA)
   const cmd = cmds[0]
@@ -398,16 +416,16 @@ async function renderInDom(name, renderFn, backend) {
   const panes = ctx.contributions.filter(c => c.area === surface.constants.PANES_AREA)
   check('registers no side pane', panes.length === 0, panes.map(c => `${c.id} (${c.data?.placement})`).join(', '))
 
-  // Settings → Plugins: one page titled like the plugin, with the title-bar tool's codicon.
+  // Settings → Plugins: one page titled like the plugin, with the sidebar entry's codicon.
   const pages = [...ctx.settingsPages]
   const sp = pages[0]?.page
-  const toolIcon = tool?.data?.icon?.props?.name
+  const navIcon = n.codicon
   check(
     'settings page registers with its title',
     pages.length === 1 && sp && sp.title === 'Image Gen' && typeof sp.render === 'function' && typeof sp.id === 'string',
     sp ? `id ${JSON.stringify(sp.id)}, title ${JSON.stringify(sp.title)}, icon ${JSON.stringify(sp.icon)}, render ${typeof sp.render}` : `${pages.length} settings pages`
   )
-  check('settings page uses the title-bar tool icon', sp && toolIcon && sp.icon === toolIcon, `page ${JSON.stringify(sp?.icon)}, tool ${JSON.stringify(toolIcon)}`)
+  check('settings page uses the sidebar entry icon', sp && navIcon && sp.icon === navIcon, `page ${JSON.stringify(sp?.icon)}, sidebar entry ${JSON.stringify(navIcon)}`)
   if (sp && typeof sp.render === 'function') {
     const errors = []
     const container = document.createElement('div')
@@ -444,28 +462,19 @@ async function renderInDom(name, renderFn, backend) {
       return `${label} threw: ${e?.message || e}`
     }
   }
-  if (tool && cmd && typeof t.onSelect === 'function' && typeof p.run === 'function') {
-    const errs = [run('onSelect', () => t.onSelect()), run('run', () => p.run()), run('onSelect again', () => t.onSelect()), run('run again', () => p.run())].filter(Boolean)
+  if (cmd && typeof p.run === 'function') {
+    const errs = [run('run', () => p.run()), run('run again', () => p.run())].filter(Boolean)
     await settle(20)
-    const opens = h.opened.filter(o => !o.closed)
-    const ids = [...new Set(opens.map(o => o.id))]
-    check('title-bar tool and palette command open without errors', errs.length === 0, errs.join('; '))
     check(
-      'both open host.openWorkspace with one id, so a second use fronts the tab',
-      opens.length === 4 && ids.length === 1 && opens.every(o => typeof o.opts?.render === 'function'),
-      `${opens.length} openWorkspace calls, ids ${JSON.stringify(ids)}, navigate calls ${h.navigated.length}`
+      'the palette command opens the page at /image-gen, and no workspace tab',
+      errs.length === 0 && h.navigated.length === 2 && h.navigated.every(x => x === EXPECTED_ROUTE) && h.opened.length === 0,
+      `${errs.join('; ')} navigate ${JSON.stringify(h.navigated)}, openWorkspace calls ${h.opened.length}`.trim()
     )
-    const o = opens[0]?.opts || {}
-    check(
-      'the tab docks in the main workspace zone',
-      opens.length > 0 && o.surface !== 'tool-panel' && (!o.dock || o.dock.pos === 'center'),
-      `title ${JSON.stringify(o.title)}, surface ${o.surface ?? 'default'}, dock ${o.dock ? JSON.stringify(o.dock) : 'default'}`
-    )
-    if (opens[0]) {
-      await renderInDom('workspace view', o.render, backend)
-      const routes = [...new Set(ctx.restLog.map(r => r.replace(/\/runs\/[^/]+/, '/runs/{id}').replace(/\/files\/[^/]+$/, '/files/{name}')))]
-      console.log(`      rest calls on open: ${routes.join(', ') || 'none'}`)
-    }
+  }
+  if (route && typeof route.render === 'function') {
+    await renderInDom('page', route.render, backend)
+    const routes = [...new Set(ctx.restLog.map(r => r.replace(/\/runs\/[^/]+/, '/runs/{id}').replace(/\/files\/[^/]+$/, '/files/{name}')))]
+    console.log(`      rest calls on open: ${routes.join(', ') || 'none'}`)
   }
   let disposeErr = null
   // The plugin's own dispose callbacks first: they must take the settings page down themselves.
@@ -485,54 +494,8 @@ async function renderInDom(name, renderFn, backend) {
     }
   }
   check('disposers run without errors', !disposeErr, disposeErr ? String(disposeErr.message || disposeErr) : `${ctx.disposers.length} disposers`)
-}
-
-// ---------------------------------------------------------------------------------------------
-// 5. pass B: an older app without host.openWorkspace -> a page in the routes area
-
-{
-  const backend = createFakeBackend({ mode: 'auto', autoMs: 50 })
-  const h = makeHost({ withWorkspace: false })
-  hostImpl = h.impl
-  hostAbsent = new Set(['openWorkspace'])
-  const ctx = makeCtx(backend)
-  let threw = null
-  try {
-    plugin.register(ctx.api)
-  } catch (e) {
-    threw = e
-  }
-  check('fallback: register(ctx) without host.openWorkspace runs without errors', !threw, threw ? String(threw.message || threw) : '')
-  const titlebarAreas = [...surface.titlebarToolAreas, ...Object.values(surface.constants.TITLEBAR_AREAS)]
-  const tool = ctx.contributions.find(c => titlebarAreas.includes(c.area))
-  const cmd = ctx.contributions.find(c => c.area === surface.constants.PALETTE_AREA)
-  const errs = []
-  for (const [label, fn] of [
-    ['onSelect', () => tool?.data?.onSelect?.()],
-    ['run', () => cmd?.data?.run?.()]
-  ]) {
-    try {
-      fn()
-    } catch (e) {
-      errs.push(`${label} threw: ${e?.message || e}`)
-    }
-  }
-  await settle(20)
-  const pathsUsed = [...new Set(h.navigated)]
-  const route = ctx.contributions.find(c => c.area === surface.constants.ROUTES_AREA && pathsUsed.includes(c.data?.path))
-  check(
-    'fallback: both open a page registered in the routes area',
-    tool && cmd && errs.length === 0 && h.navigated.length === 2 && pathsUsed.length === 1 && route && typeof route.render === 'function',
-    `${errs.join('; ')} navigate ${JSON.stringify(h.navigated)}, routes ${JSON.stringify(ctx.contributions.filter(c => c.area === surface.constants.ROUTES_AREA).map(c => c.data?.path))}`.trim()
-  )
-  check('fallback: registers no side pane', !ctx.contributions.some(c => c.area === surface.constants.PANES_AREA))
-  check('fallback: the page is at /image-gen', route?.data?.path === EXPECTED_ROUTE, route ? `path ${JSON.stringify(route.data?.path)}` : 'no page')
-  if (route) await renderInDom('fallback page', route.render, backend)
-  for (const fn of ctx.disposers) {
-    try {
-      fn()
-    } catch {}
-  }
+  const left = ctx.contributions.filter(c => [NAV_AREA, surface.constants.ROUTES_AREA, surface.constants.PALETTE_AREA].includes(c.area))
+  check('dispose removes the sidebar entry, the page and the palette command', navs.length && route && cmd && left.length === 0, left.map(c => `${c.id} in ${c.area}`).join(', ') || 'none left')
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -553,7 +516,7 @@ const waitUntil = async (what, fn, ms = 4000) => {
   return null
 }
 
-// Register the plugin with a fresh ctx and storage, open the tab and keep the view mounted.
+// Register the plugin with a fresh ctx and storage, open its page and keep the view mounted.
 const passCBackends = []
 async function mountView(backend, storage = {}) {
   passCBackends.push(backend)
@@ -563,13 +526,12 @@ async function mountView(backend, storage = {}) {
   const ctx = makeCtx(backend)
   for (const [k, v] of Object.entries(storage)) ctx.store[k] = JSON.stringify(v)
   plugin.register(ctx.api)
-  ctx.contributions.find(c => surface.titlebarToolAreas.includes(c.area))?.data?.onSelect?.()
-  const opened = h.opened.find(o => !o.closed)
+  const page = ctx.contributions.find(c => c.area === surface.constants.ROUTES_AREA && c.data?.path === EXPECTED_ROUTE)
   const errors = []
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root = createRoot(container, { onUncaughtError: e => errors.push(String(e?.stack || e)), onCaughtError: e => errors.push(String(e?.stack || e)) })
-  root.render(opened.opts.render())
+  root.render(page.render())
   const q = sel => container.querySelector(sel)
   const view = {
     ctx,
@@ -638,6 +600,117 @@ const failedLine = text => text.split('\n').filter(l => /\bfailed: /.test(l)).po
   )
   check('history: the view renders without errors', v.errors.length === 0, v.errors[0]?.split('\n')[0] ?? '')
   v.unmount()
+}
+
+// C1b. the form: a stored prompt and pickers come back, every change is saved at once, the shape
+//      picker offers the fifteen ratios in three groups and its sentence never enters the prompt.
+//      jsdom has no IndexedDB, as where the browser database is missing: an added input image
+//      works and is simply not kept.
+{
+  const RATIOS = { Square: ['1:1'], Landscape: ['5:4', '4:3', '3:2', '16:10', '16:9', '2:1', '21:9', '3:1'], Portrait: ['4:5', '3:4', '2:3', '9:16', '1:2', '1:3'] }
+  const sentenceFor = r => {
+    const [a, b] = r.split(':').map(Number)
+    return `Aspect ratio: ${r}, ${a === b ? 'square' : a > b ? 'wide landscape (horizontal)' : 'tall portrait (vertical)'} canvas.`
+  }
+  const formOf = v => ({
+    prompt: v.q('[data-ig="prompt"]')?.value ?? null,
+    shape: v.q('[data-ig="aspect"] [data-slot="select-value"]')?.textContent.trim() ?? null,
+    quality: v.q('[data-ig="quality"] [aria-pressed="true"]')?.textContent.trim() ?? null,
+    background: v.q('[data-ig="background"] [aria-pressed="true"]')?.textContent.trim() ?? null,
+    sentence: v.q('[data-ig="aspect-sentence"] code')?.textContent.trim() ?? null
+  })
+  const stored = v => (v.ctx.store.form ? JSON.parse(v.ctx.store.form) : null)
+
+  const backend = createFakeBackend({ mode: 'auto', autoMs: 80 })
+  const v = await mountView(backend, { form: { prompt: 'A stored prompt', aspect: '16:9', quality: 'low', background: 'transparent' } })
+  await waitUntil('the prompt box', () => v.q('[data-ig="prompt"]'))
+  const f0 = formOf(v)
+  check(
+    'form: a stored prompt, shape, quality and background come back when the plugin registers',
+    f0.prompt === 'A stored prompt' && f0.shape === '16:9' && f0.quality === 'Low' && f0.background === 'Transparent' && f0.sentence === sentenceFor('16:9'),
+    JSON.stringify(f0)
+  )
+  const groups = [...(v.q('[data-ig="aspect"]')?.querySelectorAll('[role=group]') ?? [])].map(g => ({
+    label: g.firstElementChild?.textContent.trim(),
+    options: [...g.querySelectorAll('[role=option]')].map(o => o.textContent.trim())
+  }))
+  const want = Object.entries(RATIOS).map(([label, options]) => ({ label, options }))
+  check('shape picker: the fifteen ratios in three groups, Square, Landscape and Portrait', JSON.stringify(groups) === JSON.stringify(want), JSON.stringify(groups))
+  v.q('[data-ig="aspect"] [role=combobox]')?.click()
+  await settle(30)
+  ;[...(v.q('[data-ig="aspect"]')?.querySelectorAll('[role=option]') ?? [])].find(o => o.textContent.trim() === '9:16')?.click()
+  await waitUntil('the 9:16 sentence', () => formOf(v).sentence === sentenceFor('9:16'), 1000)
+  const f1 = formOf(v)
+  check(
+    'shape picker: picking 9:16 shows its sentence, leaves the prompt as typed and is saved at once',
+    f1.shape === '9:16' && f1.sentence === sentenceFor('9:16') && f1.prompt === 'A stored prompt' && stored(v)?.aspect === '9:16',
+    `${JSON.stringify(f1)}, stored ${v.ctx.store.form ?? 'nothing'}`
+  )
+  await v.type('A tall lighthouse at dusk')
+  const afterType = stored(v)
+  v.q('[data-ig="quality"] [data-id="medium"]')?.click()
+  await settle(30)
+  const afterQuality = stored(v)
+  v.q('[data-ig="background"] [data-id="opaque"]')?.click()
+  await settle(30)
+  const afterBackground = stored(v)
+  check(
+    'form: typing and each picker change are saved in storage at once',
+    afterType?.prompt === 'A tall lighthouse at dusk' && afterQuality?.quality === 'medium' && afterBackground?.background === 'opaque' && afterBackground?.aspect === '9:16',
+    `after typing ${JSON.stringify(afterType)}, after quality ${JSON.stringify(afterQuality)}, after background ${JSON.stringify(afterBackground)}`
+  )
+  v.q('[data-ig="generate"]')?.click()
+  await waitUntil('the run to end and its image to show', () => /done: /.test(v.apiText()) && v.output().imgs > 0)
+  const rec = backend.state.records[0]
+  check('form: Generate posts the picked ratio as the aspect and the prompt exactly as typed', rec?.aspect === '9:16' && rec?.prompt === 'A tall lighthouse at dusk', `record aspect ${JSON.stringify(rec?.aspect)}, prompt ${JSON.stringify(rec?.prompt)}`)
+
+  // An input image through the section's file input, as a user picks one.
+  const before = uncaught.length
+  const fileInput = v.q('[data-section="inputs"] input[type=file]')
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==', 'base64')
+  if (fileInput) {
+    Object.defineProperty(fileInput, 'files', { configurable: true, value: [new w.File([png], 'dot.png', { type: 'image/png' })] })
+    fileInput.dispatchEvent(new w.Event('change', { bubbles: true }))
+  }
+  const tiles = await waitUntil('the input tile', () => v.q('[data-ig="input"]'), 2000)
+  check(
+    'inputs: without IndexedDB an added image shows and nothing fails',
+    typeof globalThis.indexedDB === 'undefined' && typeof w.indexedDB === 'undefined' && tiles && uncaught.length === before && v.errors.length === 0,
+    `IndexedDB ${typeof w.indexedDB}, tile ${tiles ? 'shown' : 'missing'}, ${uncaught.length - before} uncaught, ${v.errors.length} render errors`
+  )
+  const store = { ...v.ctx.store }
+  v.unmount()
+  // The same storage again, as after a restart: the form comes back, the image is not kept.
+  const again = await mountView(createFakeBackend({ mode: 'auto', autoMs: 80 }), Object.fromEntries(Object.entries(store).map(([k, s]) => [k, JSON.parse(s)])))
+  await waitUntil('the prompt box', () => again.q('[data-ig="prompt"]'))
+  await waitUntil('the newest saved run in the output section', () => /rejected/.test(again.output().text))
+  await settle(100)
+  const f2 = formOf(again)
+  check(
+    'form: after a restart the last prompt and pickers come back; without IndexedDB no input image does, with no error',
+    f2.prompt === 'A tall lighthouse at dusk' && f2.shape === '9:16' && f2.quality === 'Medium' && f2.background === 'Opaque' && !again.q('[data-ig="input"]') && again.errors.length === 0,
+    `${JSON.stringify(f2)}, ${again.q('[data-ig="input"]') ? 'an input tile came back' : 'no input tile'}`
+  )
+  again.unmount()
+
+  // A stored form from an older build or a bad value: old names map to their ratios, the rest to the defaults.
+  // Each view is left only once its newest saved run has loaded, so no reply of its backend lands
+  // in the next view.
+  const old = await mountView(createFakeBackend({ mode: 'auto', autoMs: 80 }), { form: { prompt: 'Old', aspect: 'portrait', quality: 'high', background: 'opaque' } })
+  await waitUntil('the newest saved run in the output section', () => /rejected/.test(old.output().text))
+  await settle(100)
+  const f3 = formOf(old)
+  old.unmount()
+  const bad = await mountView(createFakeBackend({ mode: 'auto', autoMs: 80 }), { form: { prompt: 42, aspect: 'wide', quality: 'ultra', background: 'glass' } })
+  await waitUntil('the newest saved run in the output section', () => /rejected/.test(bad.output().text))
+  await settle(100)
+  const f4 = formOf(bad)
+  bad.unmount()
+  check(
+    'form: an old stored shape name comes back as its ratio, unknown values as the defaults',
+    f3.shape === '2:3' && f3.sentence === sentenceFor('2:3') && f4.prompt === '' && f4.shape === '1:1' && f4.quality === 'High' && f4.background === 'Opaque',
+    `portrait -> ${JSON.stringify(f3.shape)}; bad values -> ${JSON.stringify(f4)}`
+  )
 }
 
 // C2. the newest saved run failed: the output section shows its failure on opening; a failed run

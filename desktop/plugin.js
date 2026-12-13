@@ -1,9 +1,8 @@
 // image-gen — desktop half. Plain ESM, no build step: it imports only @hermes/plugin-sdk, react and
 // react/jsx-runtime, and writes its UI with jsx() calls.
 //
-// The "Image Gen" view docks as a tab beside the chat sessions through host.openWorkspace. On a desktop
-// without that call the same view registers as a page in the routes area. A title-bar tool and a ⌘K
-// palette command open the tab (or the page) and front it when it is already open.
+// The "Image Gen" view is a full page at /image-gen in the routes area, opened from its row in the
+// app's left sidebar (the sidebar.nav area) and from a ⌘K palette command.
 //
 // Every route, field and value comes from the plan's "Constraints, Shared contract":
 //   POST /runs, GET /runs/{id}, GET /history?limit=&before=, GET /runs/{id}/files/{name}, GET /quota
@@ -14,8 +13,9 @@
 // the stylesheet and wires the contributions; the components do the rest.
 //
 // ctx.storage keys: `layout` (section order, collapsed flags and sizes), `prefs` (`hideBars`, the
-// Hide section bars setting) and `pendingRun` (the run that is waiting, so a reloaded plugin resumes
-// polling it).
+// Hide section bars setting), `pendingRun` (the run that is waiting, so a reloaded plugin resumes
+// polling it) and `form` (the prompt and the shape, quality and background pickers). The input
+// images are kept in the browser's IndexedDB, in a database named hermes.plugin.image-gen.
 
 import {
   Button,
@@ -39,20 +39,19 @@ import {
 } from '@hermes/plugin-sdk'
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
+// The sidebar row and the shape picker, imported on their own line.
+import { SIDEBAR_NAV_AREA, Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue } from '@hermes/plugin-sdk'
 
 const ID = 'image-gen'
 const TITLE = 'Image Gen'
 const ROUTE_PATH = '/image-gen'
-// The band draws `titleBar.tools.<side>` data contributions as its own icon buttons (TitlebarTool:
-// { id, label, icon, onSelect }). The SDK has no constant for this area; the string is the one the
-// app reads (app/contrib/panes.tsx, useTitlebarToolContributions) and its contract probe uses.
-const TITLEBAR_TOOLS_RIGHT = 'titleBar.tools.right'
 
 const STORAGE_LAYOUT = 'layout'
 const STORAGE_PENDING = 'pendingRun'
 const STORAGE_PREFS = 'prefs'
+const STORAGE_FORM = 'form'
 
-// The title-bar tool's codicon, also the settings page's icon.
+// The sidebar row's codicon, also the settings page's icon.
 const PLUGIN_ICON = 'symbol-color'
 const HIDE_BARS_LABEL = 'Hide section bars'
 const SHOW_BARS_LABEL = 'Show section bars'
@@ -89,11 +88,16 @@ const SECTIONS = [
 const SECTION_IDS = SECTIONS.map(s => s.id)
 const SECTION_BY_ID = Object.fromEntries(SECTIONS.map(s => [s.id, s]))
 
-const ASPECTS = [
-  { id: 'square', label: 'Square' },
-  { id: 'portrait', label: 'Portrait' },
-  { id: 'landscape', label: 'Landscape' }
+// The shapes: the fifteen ratios the endpoint produced from the suggested sentence in the live test
+// (planning/tab-round-2/report-aspect.md). Each id is the ratio itself. The backend still takes the
+// round-1 names as aliases, and an old record or stored form shows them as their ratios.
+const ASPECT_GROUPS = [
+  { label: 'Square', ids: ['1:1'] },
+  { label: 'Landscape', ids: ['5:4', '4:3', '3:2', '16:10', '16:9', '2:1', '21:9', '3:1'] },
+  { label: 'Portrait', ids: ['4:5', '3:4', '2:3', '9:16', '1:2', '1:3'] }
 ]
+const ASPECT_IDS = ASPECT_GROUPS.flatMap(group => group.ids)
+const ASPECT_ALIASES = { square: '1:1', portrait: '2:3', landscape: '3:2' }
 const QUALITIES = [
   { id: 'low', label: 'Low' },
   { id: 'medium', label: 'Medium' },
@@ -104,18 +108,27 @@ const BACKGROUNDS = [
   { id: 'transparent', label: 'Transparent' }
 ]
 
+// A ratio id, or an old name as its ratio; null for anything else.
+function knownAspect(value) {
+  const id = Object.hasOwn(ASPECT_ALIASES, value) ? ASPECT_ALIASES[value] : value
+
+  return ASPECT_IDS.includes(id) ? id : null
+}
+
 // Suggested only. The app shows the sentence with a copy button and never writes it into the prompt.
-const ASPECT_SENTENCES = {
-  square: 'Aspect ratio: 1:1, square canvas.',
-  portrait: 'Aspect ratio: 2:3, tall portrait (vertical) canvas.',
-  landscape: 'Aspect ratio: 3:2, wide landscape (horizontal) canvas.'
+// The wording is the one that produced every ratio in the live test.
+function aspectSentence(id) {
+  const [w, h] = String(id).split(':').map(Number)
+  const canvas = w === h ? 'square' : w > h ? 'wide landscape (horizontal)' : 'tall portrait (vertical)'
+
+  return `Aspect ratio: ${id}, ${canvas} canvas.`
 }
 
 const ASPECT_WARNING =
   'The ChatGPT backend may ignore this setting and pick the shape from the prompt. Copy the sentence below into your prompt to ask for this shape.'
 const QUALITY_WARNING = 'The ChatGPT backend may ignore this setting and pick the quality itself.'
 
-const DEFAULT_FORM = { prompt: '', aspect: 'square', quality: 'high', background: 'opaque' }
+const DEFAULT_FORM = { prompt: '', aspect: '1:1', quality: 'high', background: 'opaque' }
 
 // --- a tiny store (React's useSyncExternalStore, no SDK state needed) -------------------------------
 
@@ -157,7 +170,7 @@ const S = {
   detail: createStore(null)
 }
 
-const runtime = { ctx: null, cancelPoll: null, closeTab: null, routeRegistered: false, keySeq: 0, latestTried: false, historySeq: 0 }
+const runtime = { ctx: null, cancelPoll: null, keySeq: 0, latestTried: false, historySeq: 0 }
 
 function resetState() {
   S.layout.set(defaultLayout())
@@ -722,7 +735,7 @@ async function generate() {
   // The prompt goes exactly as typed. The app never adds the aspect sentence or anything else.
   const body = {
     prompt: form.prompt,
-    aspect: form.aspect,
+    aspect: knownAspect(form.aspect) ?? DEFAULT_FORM.aspect,
     quality: form.quality,
     background: form.background,
     images: inputs.map(item => ({ name: item.name, data_url: item.dataUrl }))
@@ -1033,6 +1046,240 @@ async function addFiles(fileList) {
 const removeInput = key => S.inputs.set(list => list.filter(item => item.key !== key))
 const hasFiles = event => Array.from(event.dataTransfer?.types ?? []).includes('Files')
 
+// --- the form across restarts -------------------------------------------------------------------------
+//
+// The prompt and the three pickers go to ctx.storage (`form`) on every change of S.form, and the
+// input images to IndexedDB on every change of S.inputs, whoever makes the change: typing, a picker,
+// a file, a removal, or a restore from the history. register() reads the form back before it starts
+// listening, and the images come back from the database one by one, in their order.
+//
+// The database (named after the plugin's storage prefix) holds one entry per image, under its own
+// key, with the image as a Blob plus its name, type and byte count, and one entry, `order`, with
+// the list of image keys in order. Without IndexedDB (or when it fails) the images are not kept.
+
+const INPUTS_DB = `hermes.plugin.${ID}`
+const INPUTS_STORE = 'inputs'
+const INPUTS_ORDER = 'order'
+
+function normalizeForm(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {}
+
+  return {
+    prompt: typeof r.prompt === 'string' ? r.prompt : DEFAULT_FORM.prompt,
+    aspect: knownAspect(r.aspect) ?? DEFAULT_FORM.aspect,
+    quality: QUALITIES.some(q => q.id === r.quality) ? r.quality : DEFAULT_FORM.quality,
+    background: BACKGROUNDS.some(b => b.id === r.background) ? r.background : DEFAULT_FORM.background
+  }
+}
+
+function openInputsDb() {
+  return new Promise(resolve => {
+    try {
+      if (typeof indexedDB === 'undefined' || !indexedDB) {
+        resolve(null)
+
+        return
+      }
+
+      const req = indexedDB.open(INPUTS_DB, 1)
+
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(INPUTS_STORE)) {
+          req.result.createObjectStore(INPUTS_STORE)
+        }
+      }
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = () => resolve(null)
+    } catch {
+      resolve(null)
+    }
+  })
+}
+
+// One transaction on the store; resolves with what `work` returned once the transaction committed.
+function inputsTx(db, mode, work) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(INPUTS_STORE, mode)
+    const out = work(tx.objectStore(INPUTS_STORE))
+
+    tx.oncomplete = () => resolve(out)
+    tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'))
+    tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'))
+  })
+}
+
+function dataUrlBlob(dataUrl, type) {
+  const m = /^data:([^;,]*)((?:;[^;,]*)*?)(;base64)?,(.*)$/s.exec(String(dataUrl ?? ''))
+
+  if (!m) {
+    return null
+  }
+
+  if (!m[3]) {
+    return new Blob([decodeURIComponent(m[4])], { type: m[1] || type || '' })
+  }
+
+  const bin = atob(m[4])
+  const bytes = new Uint8Array(bin.length)
+
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i)
+  }
+
+  return new Blob([bytes], { type: m[1] || type || '' })
+}
+
+// Starts keeping the form; returns the function that stops it.
+function keepForm() {
+  const state = { stopped: false, ids: new Map(), restoring: [], chain: Promise.resolve(), db: openInputsDb() }
+  const idOf = item => state.ids.get(item?.key ?? item)
+
+  // Write the images added since the last change, drop the removed ones, and write the order.
+  const syncInputs = (dropped = []) => {
+    const list = S.inputs.get()
+    const added = []
+    const present = new Set()
+
+    for (const item of list) {
+      let id = idOf(item)
+
+      if (!id) {
+        id = `img-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`
+        state.ids.set(item?.key ?? item, id)
+        added.push([id, item])
+      }
+
+      present.add(id)
+    }
+
+    const removed = [...dropped]
+
+    for (const [key, id] of [...state.ids]) {
+      if (!present.has(id)) {
+        state.ids.delete(key)
+        removed.push(id)
+      }
+    }
+
+    const order = [...list.map(idOf), ...state.restoring]
+
+    state.chain = state.chain
+      .then(async () => {
+        const db = await state.db
+
+        if (!db) {
+          return
+        }
+
+        const blobs = added.map(([id, item]) => [id, item, dataUrlBlob(item.dataUrl, item.type)])
+        const unreadable = new Set(blobs.filter(([, , blob]) => !blob).map(([id]) => id))
+
+        await inputsTx(db, 'readwrite', store => {
+          for (const [id, item, blob] of blobs) {
+            if (blob) {
+              store.put({ blob, name: String(item.name ?? ''), type: item.type || blob.type, bytes: Number(item.bytes) || blob.size }, id)
+            }
+          }
+
+          for (const id of removed) {
+            store.delete(id)
+          }
+
+          store.put(
+            order.filter(id => !unreadable.has(id)),
+            INPUTS_ORDER
+          )
+        })
+      })
+      .catch(() => {
+        // Storage full or blocked: the images still hold until the plugin reloads.
+      })
+  }
+
+  // The images of the last session, appended one by one as each is read back.
+  const restoreInputs = async () => {
+    const db = await state.db
+
+    if (!db || state.stopped) {
+      return
+    }
+
+    let order = []
+
+    try {
+      const req = await inputsTx(db, 'readonly', store => store.get(INPUTS_ORDER))
+
+      order = Array.isArray(req.result) ? req.result.filter(id => typeof id === 'string') : []
+    } catch {
+      return
+    }
+
+    state.restoring = [...order]
+
+    const lost = []
+
+    for (const id of order) {
+      let item = null
+      let name = null
+
+      try {
+        const req = await inputsTx(db, 'readonly', store => store.get(id))
+        const entry = req.result
+
+        name = entry?.name || null
+
+        if (entry && entry.blob instanceof Blob) {
+          item = {
+            key: nextKey(),
+            name: name || 'image',
+            type: entry.type || entry.blob.type,
+            bytes: Number(entry.bytes) || entry.blob.size,
+            dataUrl: await readDataUrl(entry.blob)
+          }
+        }
+      } catch {
+        item = null
+      }
+
+      if (state.stopped) {
+        return
+      }
+
+      state.restoring = state.restoring.filter(x => x !== id)
+
+      if (item && S.inputs.get().length < MAX_INPUTS) {
+        state.ids.set(item.key, id)
+        S.inputs.set(list => [...list, item])
+      } else {
+        lost.push(name ?? 'An input image')
+        syncInputs([id])
+      }
+    }
+
+    if (lost.length > 0) {
+      notify('warning', `Could not bring back ${lost.join(', ')} from the last session; ${lost.length === 1 ? 'it was' : 'they were'} dropped.`)
+    }
+  }
+
+  const stopForm = S.form.subscribe(() => storageSet(STORAGE_FORM, S.form.get()))
+  const stopInputs = S.inputs.subscribe(() => syncInputs())
+
+  void restoreInputs()
+
+  return () => {
+    if (state.stopped) {
+      return
+    }
+
+    state.stopped = true
+    stopForm()
+    stopInputs()
+    void state.chain.then(async () => (await state.db)?.close())
+  }
+}
+
+let stopKeepingForm = null
+
 // --- components ---------------------------------------------------------------------------------------
 
 function Icon({ name, className }) {
@@ -1069,11 +1316,36 @@ function IconButton({ icon, label, onClick, disabled, dataIg }) {
   })
 }
 
+// The shape picker: the fifteen ratios in a grouped select, each item labelled with its ratio.
+function ShapePicker({ value, onChange }) {
+  return jsxs(Select, {
+    value,
+    onValueChange: onChange,
+    children: [
+      jsx(SelectTrigger, { className: 'ig-shape', size: 'sm', 'aria-label': 'Shape', 'data-ig': 'aspect-picker', children: jsx(SelectValue, {}) }, 't'),
+      jsx(
+        SelectContent,
+        {
+          children: ASPECT_GROUPS.map(group =>
+            jsxs(
+              SelectGroup,
+              { children: [jsx(SelectLabel, { children: group.label }, 'l'), ...group.ids.map(id => jsx(SelectItem, { value: id, children: id }, id))] },
+              group.label
+            )
+          )
+        },
+        'c'
+      )
+    ]
+  })
+}
+
 function PromptSection() {
   const form = useStore(S.form)
   const run = useStore(S.run)
   const busy = run.phase === 'posting' || run.phase === 'running'
-  const sentence = ASPECT_SENTENCES[form.aspect] ?? ASPECT_SENTENCES.square
+  const aspect = knownAspect(form.aspect) ?? DEFAULT_FORM.aspect
+  const sentence = aspectSentence(aspect)
   const set = patch => S.form.set(prev => ({ ...prev, ...patch }))
 
   return jsxs('div', {
@@ -1098,7 +1370,7 @@ function PromptSection() {
         className: 'ig-row',
         'data-ig': 'aspect',
         children: [
-          jsx(SegmentedControl, { options: ASPECTS, value: form.aspect, onChange: aspect => set({ aspect }) }),
+          jsx(ShapePicker, { value: aspect, onChange: next => set({ aspect: next }) }),
           jsx(Warn, { text: ASPECT_WARNING })
         ]
       }),
@@ -1486,7 +1758,7 @@ function historySummary(item) {
   return [
     shortPrompt(item.prompt),
     created !== null ? hourMinute(created) : null,
-    `${item.aspect}, ${item.quality} → ${result}`,
+    `${knownAspect(item.aspect) ?? item.aspect}, ${item.quality} → ${result}`,
     inputsText(Number(item.input_count) || 0)
   ]
     .filter(Boolean)
@@ -2154,6 +2426,7 @@ const CSS = `
 .ig-warn{display:inline-flex;align-items:center;color:var(--ui-status-warning,var(--ui-text-tertiary));cursor:help;border-radius:3px}
 .ig-suggest{display:flex;align-items:center;gap:4px;min-width:0;color:var(--ui-text-tertiary)}
 .ig-suggest-text{font-family:var(--font-mono);font-size:11.5px;overflow-wrap:anywhere;user-select:text;border-radius:3px}
+.ig-shape{width:auto;min-width:84px;flex:none;font-variant-numeric:tabular-nums}
 .ig-generate-row{display:flex;justify-content:flex-end;align-items:center;gap:8px;color:var(--ui-text-tertiary)}
 .ig-inputs{display:flex;flex-wrap:wrap;gap:8px;align-content:flex-start}
 .ig-tile{position:relative;box-sizing:border-box;flex:none;width:120px;height:90px;border:1px solid var(--ui-stroke-secondary);border-radius:6px;display:flex;align-items:center;justify-content:center;overflow:hidden}
@@ -2217,49 +2490,24 @@ function installStyle(ctx) {
   ctx.onDispose?.(() => el.remove())
 }
 
-// --- opening the tab ----------------------------------------------------------------------------------
+// --- opening the page ---------------------------------------------------------------------------------
 
-function ensureRoute() {
-  if (runtime.routeRegistered || !runtime.ctx) {
-    return
-  }
-
-  runtime.ctx.register({ id: 'page', area: ROUTES_AREA, data: { path: ROUTE_PATH }, render: renderView })
-  runtime.routeRegistered = true
-}
-
-// Calling host.openWorkspace again with the same id fronts the open tab instead of adding a second one.
-function openTab() {
-  if (typeof host?.openWorkspace === 'function') {
-    try {
-      runtime.closeTab = host.openWorkspace(ID, {
-        title: TITLE,
-        render: renderView,
-        onClose: () => {
-          runtime.closeTab = null
-        }
-      })
-
-      return
-    } catch (error) {
-      console.warn(`[${ID}] openWorkspace failed, opening the page instead`, error)
-    }
-  }
-
-  ensureRoute()
-  host?.navigate?.(ROUTE_PATH)
-}
+const openPage = () => host?.navigate?.(ROUTE_PATH)
 
 export default {
   id: ID,
   name: TITLE,
   description: 'Generate images on your ChatGPT plan, with every reply header, the JSON reply, the image quota and a saved history.',
   register(ctx) {
+    // A registration that was not disposed must not save this one's reset into the stored form.
+    stopKeepingForm?.()
     runtime.ctx = ctx
-    runtime.routeRegistered = false
     resetState()
     S.layout.set(normalizeLayout(storageGet(STORAGE_LAYOUT, null)))
     S.prefs.set(normalizePrefs(storageGet(STORAGE_PREFS, null)))
+    S.form.set(normalizeForm(storageGet(STORAGE_FORM, null)))
+    const stopKeeping = keepForm()
+    stopKeepingForm = stopKeeping
     installStyle(ctx)
 
     // Settings → Plugins → Image Gen. `?.` keeps the plugin loading on hosts without settings pages.
@@ -2270,27 +2518,16 @@ export default {
       render: () => jsx(SettingsPage, {})
     })
 
-    // No openWorkspace on this desktop: the view lives on a page in the routes area instead.
-    if (typeof host?.openWorkspace !== 'function') {
-      ensureRoute()
-    }
-
-    ctx.register({
-      id: 'open-tool',
-      area: TITLEBAR_TOOLS_RIGHT,
-      data: {
-        id: `${ID}.open`,
-        label: TITLE,
-        icon: jsx(Codicon, { name: PLUGIN_ICON }),
-        onSelect: () => openTab()
-      }
-    })
+    // The page and its left sidebar row, the way the app's Kanban plugin and the SDK doc pair them
+    // (app/routes.ts: ROUTES_AREA, SIDEBAR_NAV_AREA and SidebarNavContribution { codicon, label, path }).
+    ctx.register({ id: 'page', area: ROUTES_AREA, title: TITLE, data: { path: ROUTE_PATH }, render: renderView })
+    ctx.register({ id: 'nav', area: SIDEBAR_NAV_AREA, data: { codicon: PLUGIN_ICON, label: TITLE, path: ROUTE_PATH } })
 
     const command = {
       id: `${ID}.open`,
       label: 'Open Image Gen',
       keywords: ['image', 'generate', 'picture', 'gpt-image', 'chatgpt'],
-      run: () => openTab()
+      run: () => openPage()
     }
 
     if (icons && typeof icons === 'object' && icons.ImageIcon) {
@@ -2325,14 +2562,10 @@ export default {
         // The host already removed it.
       }
 
-      const close = runtime.closeTab
+      stopKeeping()
 
-      runtime.closeTab = null
-
-      try {
-        close?.()
-      } catch {
-        // The tab is already gone.
+      if (stopKeepingForm === stopKeeping) {
+        stopKeepingForm = null
       }
 
       if (runtime.ctx === ctx) {

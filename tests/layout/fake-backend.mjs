@@ -151,7 +151,14 @@ function hslToRgb(h, s, l) {
 // ---------------------------------------------------------------------------------------------
 // record helpers
 
-const SIZES = { square: '1024x1024', portrait: '1024x1536', landscape: '1536x1024' }
+// POST /runs aspect: the fifteen ratio ids, and the round-1 names kept as aliases. The size sent
+// follows the orientation only (Shared contract, round 2): 1:1 square, wider landscape, taller portrait.
+const RATIO_IDS = ['1:1', '5:4', '4:5', '4:3', '3:4', '3:2', '2:3', '16:10', '16:9', '9:16', '2:1', '1:2', '21:9', '3:1', '1:3']
+const ratioSize = r => {
+  const [w, h] = r.split(':').map(Number)
+  return w === h ? '1024x1024' : w > h ? '1536x1024' : '1024x1536'
+}
+const SIZES = { square: '1024x1024', portrait: '1024x1536', landscape: '1536x1024', ...Object.fromEntries(RATIO_IDS.map(r => [r, ratioSize(r)])) }
 const pad = n => String(n).padStart(2, '0')
 
 function localStamp(d) {
@@ -473,7 +480,7 @@ export function historyItem(record, files) {
 // ---------------------------------------------------------------------------------------------
 // the fake backend
 
-const ASPECTS = ['square', 'portrait', 'landscape']
+const ASPECTS = [...RATIO_IDS, 'square', 'portrait', 'landscape']
 const QUALITIES = ['low', 'medium', 'high']
 const BACKGROUNDS = ['opaque', 'transparent']
 const MIME_RE = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/
@@ -606,7 +613,7 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
         throw new HttpError(400, { error: msg })
       }
       if (typeof b.prompt !== 'string' || !b.prompt.trim()) bad('prompt is required')
-      if (!ASPECTS.includes(b.aspect)) bad(`aspect must be one of ${ASPECTS.join(', ')}`)
+      if (!ASPECTS.includes(b.aspect)) bad(`aspect must be one of the ratios ${RATIO_IDS.join(', ')} (square, portrait and landscape are still accepted)`)
       if (!QUALITIES.includes(b.quality)) bad(`quality must be one of ${QUALITIES.join(', ')}`)
       if (!BACKGROUNDS.includes(b.background)) bad(`background must be one of ${BACKGROUNDS.join(', ')}`)
       const images = b.images ?? []
