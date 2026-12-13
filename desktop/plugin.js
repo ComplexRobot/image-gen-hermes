@@ -2382,7 +2382,29 @@ function QualityField({ settings }) {
 
   useEffect(() => setText(String(settings.quality)), [settings.quality])
 
-  return jsx(Input, {
+  // The browser's own range input (the SDK exports no slider), in step with the number field: both
+  // read the store's quality, and each writes it, so the other follows at once.
+  const slider = jsx('input', {
+    type: 'range',
+    min: 1,
+    max: 100,
+    step: 1,
+    className: 'ig-dl-slider',
+    value: settings.quality,
+    disabled: settings.type === 'png',
+    'aria-label': 'Quality slider',
+    'data-ig': 'download-quality-slider',
+    onChange: event => {
+      const n = Number(event.target.value)
+
+      if (Number.isInteger(n) && n >= 1 && n <= 100) {
+        setText(String(n))
+        setDownload({ quality: n })
+      }
+    }
+  }, 'slider')
+
+  const field = jsx(Input, {
     type: 'number',
     min: 1,
     max: 100,
@@ -2405,7 +2427,9 @@ function QualityField({ settings }) {
       }
     },
     onBlur: () => setText(String(downloadStore.get().quality))
-  })
+  }, 'field')
+
+  return jsxs('div', { className: 'ig-dl-quality-pair', children: [slider, field] })
 }
 
 function DownloadFields() {
@@ -3236,6 +3260,10 @@ const CSS = `
 .ig-dl-help{font-size:11px;line-height:1.45;color:var(--ui-text-tertiary)}
 .ig-dl-code{white-space:nowrap;font-family:var(--font-mono);color:var(--ui-text-secondary)}
 .ig-dl-quality{width:72px}
+.ig-dl-quality-pair{display:flex;align-items:center;gap:8px;flex:1 1 180px;min-width:0}
+.ig-dl-slider{flex:1 1 auto;min-width:80px;height:16px;margin:0;accent-color:var(--ui-accent);cursor:pointer}
+.ig-dl-slider:disabled{opacity:.5;cursor:not-allowed}
+.ig-dl-slider:focus-visible{outline:2px solid var(--ui-accent);outline-offset:2px}
 .ig-dl-hint{font-size:11px;color:var(--ui-text-tertiary)}
 .ig-dl-page{margin-top:10px;max-width:560px}
 .ig-fields{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:3px 12px;align-content:start}

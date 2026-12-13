@@ -1308,6 +1308,19 @@ function scenarios(ctx) {
         const ymd = await page.evaluate(`(() => { const d = new Date(Date.parse(window.__harness.backend.state.records.find(r => r.state === 'done').created_at)); const p = n => String(n).padStart(2, '0'); return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) })()`)
         const typed = await page.waitFor('the example to follow the typed pattern', `(() => { const p = ${POPOVER}; return p && p.example === ${J(`gpt-image-2-codex_${ymd}_1x1_1254x1254%q.png`)} && /%q/.test(p.note || '') && p })()`, 3000)
         notes.push(`typed a pattern: example ${J(typed.example)}, note ${J(typed.note)}`)
+        // The quality slider beside the field: greyed out with it for PNG, in step with it for JPG.
+        if (!typed.slider) throw new Error('no quality slider in the popover')
+        notes.push(`popover slider: ${J(typed.slider)}`)
+        if (typed.slider.type !== 'range' || typed.slider.min !== '1' || typed.slider.max !== '100' || typed.slider.value !== '100' || !typed.slider.disabled) throw new Error('the slider should run from 1 to 100, show 100 and be greyed out for PNG')
+        const jpg = await page.evaluate(`(() => { const b = document.querySelector('[data-ig="download-popover"] [data-ig="download-type"] [data-id="jpg"]'); const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+        await page.click(jpg)
+        await page.waitFor('JPG picked, the slider and field enabled', `(() => { const p = ${POPOVER}; return p && p.type === 'jpg' && !p.qualityDisabled && p.slider && !p.slider.disabled })()`, 3000)
+        await checkQualitySlider(page, '[data-ig="download-popover"]', POPOVER, notes, 'popover')
+        const png = await page.evaluate(`(() => { const b = document.querySelector('[data-ig="download-popover"] [data-ig="download-type"] [data-id="png"]'); const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+        await page.click(png)
+        const back = await page.waitFor('PNG picked, the slider and field greyed out', `(() => { const p = ${POPOVER}; return p && p.type === 'png' && p.qualityDisabled && p.slider && p.slider.disabled && p })()`, 3000)
+        notes.push(`PNG again: field ${J(back.quality)} and slider ${J(back.slider.value)} greyed out`)
+        await settle(page)
       }
     },
     {
@@ -1363,15 +1376,19 @@ function scenarios(ctx) {
         notes.push(`settings page: switches ${s.switches}, pattern ${J(s.pattern)}, example ${J(s.example)}, type ${J(s.type)}, quality ${J(s.quality)}${s.qualityDisabled ? ' (greyed out)' : ''}`)
         if (s.switches !== 1) throw new Error(`the settings page should keep one switch, it has ${s.switches}`)
         if (s.type !== 'png' || s.quality !== '100' || !s.qualityDisabled) throw new Error('the page should show PNG with quality 100, greyed out')
+        if (!s.slider || s.slider.type !== 'range' || s.slider.value !== '100' || !s.slider.disabled) throw new Error(`the page should show a quality slider at 100, greyed out for PNG: ${J(s.slider)}`)
+        notes.push(`settings page slider: ${J(s.slider)}`)
         const webp = await page.evaluate(`(() => { const b = document.querySelector('[data-harness-settings-area] [data-ig="download-type"] [data-id="webp"]'); const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
         await page.click(webp)
         await page.waitFor('WebP picked and the quality field enabled', `(() => { const p = ${SETTINGS_DOWNLOAD}; return p && p.type === 'webp' && !p.qualityDisabled })()`, 3000)
+        await page.waitFor('WebP picked and the quality slider enabled', `(() => { const p = ${SETTINGS_DOWNLOAD}; return p && p.slider && !p.slider.disabled })()`, 3000)
+        await checkQualitySlider(page, '[data-harness-settings-area] [data-ig="download-settings"]', SETTINGS_DOWNLOAD, notes, 'settings page')
         // The same store: the tab's popover shows the page's choice at once.
         await page.click(await page.evaluate(`(${GEAR}).gearPoint`))
-        const pop = await page.waitFor('the tab popover to show WebP', `(() => { const p = ${POPOVER}; return p && p.type === 'webp' && !p.qualityDisabled && p })()`, 3000)
+        const pop = await page.waitFor('the tab popover to show WebP and quality 75 on its slider and field', `(() => { const p = ${POPOVER}; return p && p.type === 'webp' && !p.qualityDisabled && p.quality === '75' && p.slider && p.slider.value === '75' && !p.slider.disabled && p })()`, 3000)
         const saved = await page.evaluate(`localStorage.getItem('hermes.plugin.image-gen.download')`)
-        notes.push(`picked WebP on the page: the tab popover shows ${J(pop.type)}; storage download=${saved}`)
-        if (!/"type":"webp"/.test(saved || '') || !/"quality":100/.test(saved || '')) throw new Error(`the download setting was not saved: ${saved}`)
+        notes.push(`picked WebP and quality 75 on the page: the tab popover shows ${J(pop.type)}, field ${J(pop.quality)}, slider ${J(pop.slider.value)}; storage download=${saved}`)
+        if (!/"type":"webp"/.test(saved || '') || !/"quality":75/.test(saved || '')) throw new Error(`the download setting was not saved: ${saved}`)
       }
     },
     {
@@ -1466,6 +1483,7 @@ const READ_FIELDS = `(el => {
   const q = s => el.querySelector(s)
   const t = q('[data-ig="download-type"] [aria-pressed="true"]')
   const qa = q('[data-ig="download-quality"]')
+  const sl = q('[data-ig="download-quality-slider"]')
   return {
     pattern: q('[data-ig="download-pattern"]')?.value ?? null,
     example: q('[data-ig="download-example"]')?.textContent ?? null,
@@ -1473,9 +1491,55 @@ const READ_FIELDS = `(el => {
     type: t ? t.getAttribute('data-id') : null,
     quality: qa ? qa.value : null,
     qualityDisabled: Boolean(qa?.disabled),
+    slider: sl ? { type: sl.type, min: sl.min, max: sl.max, value: sl.value, disabled: sl.disabled } : null,
     switches: el.querySelectorAll('[role=switch]').length
   }
 })`
+
+// The quality slider and number field inside the container `sel`: their boxes, a point at `frac`
+// of the slider's width, and whether the popover or page box holds both and the row fits.
+const QUALITY_ROW = (sel, frac) => `(() => {
+  const box = document.querySelector(${J(sel)})
+  if (!box || !box.getClientRects().length) return null
+  const sl = box.querySelector('[data-ig="download-quality-slider"]')
+  const num = box.querySelector('[data-ig="download-quality"]')
+  if (!sl || !num) return null
+  sl.scrollIntoView({ block: 'nearest' })
+  const rect = el => { const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } }
+  const b = rect(box), s = rect(sl), n = rect(num)
+  const inside = r => r.x >= b.x && r.y >= b.y && r.x + r.w <= b.x + b.w && r.y + r.h <= b.y + b.h
+  return {
+    box: b, slider: s, field: n,
+    fits: inside(s) && inside(n) && b.x >= 0 && b.y >= 0 && b.x + b.w <= window.innerWidth && b.y + b.h <= window.innerHeight && box.scrollWidth <= box.clientWidth + 1,
+    sameRow: Math.abs(s.y + s.h / 2 - (n.y + n.h / 2)) <= 4,
+    point: { x: Math.round(s.x + s.w * ${frac}), y: Math.round(s.y + s.h / 2) }
+  }
+})()`
+
+// Check the quality slider in `sel` (the popover or the settings page) with WebP or JPG picked:
+// a click on the slider moves the field and the saved value, typing in the field moves the slider.
+async function checkQualitySlider(page, sel, read, notes, where) {
+  const row = await page.waitFor(`the quality slider and field ${where}`, QUALITY_ROW(sel, 0.3), 3000)
+  notes.push(`${where}: slider ${row.slider.w}x${row.slider.h} at ${row.slider.x},${row.slider.y}, field ${row.field.w}x${row.field.h} at ${row.field.x},${row.field.y}, box ${row.box.w}x${row.box.h} at ${row.box.x},${row.box.y}; fits ${row.fits}, same row ${row.sameRow}`)
+  if (!row.fits) throw new Error(`${where}: the slider and field do not fit inside the box and the window`)
+  if (!row.sameRow) throw new Error(`${where}: the slider is not beside the field`)
+  await page.click(row.point)
+  const moved = await page.waitFor(
+    `${where}: the field and the saved value to follow the slider`,
+    `(() => { const p = ${read}; const s = JSON.parse(localStorage.getItem('hermes.plugin.image-gen.download') || 'null'); return p && p.slider && p.slider.value !== '100' && p.quality === p.slider.value && s && String(s.quality) === p.slider.value && { p, s } })()`,
+    3000
+  )
+  notes.push(`${where}: clicked the slider at 30%: slider ${J(moved.p.slider.value)}, field ${J(moved.p.quality)}, saved quality ${moved.s.quality}`)
+  await page.evaluate(`(() => { const el = document.querySelector(${J(sel)}).querySelector('[data-ig="download-quality"]'); el.focus(); el.select() })()`)
+  await page.send('Input.insertText', { text: '75' })
+  const typed = await page.waitFor(
+    `${where}: the slider to follow the typed 75`,
+    `(() => { const p = ${read}; const s = JSON.parse(localStorage.getItem('hermes.plugin.image-gen.download') || 'null'); return p && p.slider && p.slider.value === '75' && p.quality === '75' && s && s.quality === 75 && { p, s } })()`,
+    3000
+  )
+  notes.push(`${where}: typed 75 in the field: slider ${J(typed.p.slider.value)}, saved quality ${typed.s.quality}`)
+  return moved.p.slider.value
+}
 const POPOVER = `(() => { const p = document.querySelector('[data-ig="download-popover"]'); return p && p.getClientRects().length ? ${READ_FIELDS}(p) : null })()`
 const SETTINGS_DOWNLOAD = `(() => { const a = document.querySelector('[data-harness-settings-area]'); return a && a.querySelector('[data-ig="download-pattern"]') ? ${READ_FIELDS}(a) : null })()`
 

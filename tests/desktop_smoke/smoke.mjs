@@ -905,6 +905,40 @@ const failedLine = text => text.split('\n').filter(l => /\bfailed: /.test(l)).po
     root.unmount()
     box.remove()
   }
+
+  // The quality slider beside the number field, in the popover: the two show one value, each moves
+  // the other, the value is saved, and both are greyed out while PNG is picked.
+  {
+    const slider = () => field('[data-ig="download-quality-slider"]')
+    const num = () => field('[data-ig="download-quality"]')
+    const savedQuality = () => (v.ctx.store.download ? JSON.parse(v.ctx.store.download).quality : null)
+    const steps = []
+    const found = await waitUntil('the quality slider in the popover', () => slider() && num(), 1500)
+    steps.push(found ? `slider type ${slider().type}, ${slider().min} to ${slider().max}, value ${slider().value}, disabled ${slider().disabled}` : 'no slider in the popover')
+    const pngOk = Boolean(found) && slider().type === 'range' && slider().min === '1' && slider().max === '100' && slider().value === '100' && slider().disabled && num().disabled
+    let moveOk = false
+    let typeOk = false
+    let backOk = false
+    if (found) {
+      pop()?.querySelector('[data-ig="download-type"] [data-id="jpg"]')?.click()
+      const enabled = await waitUntil('JPG picked, the slider enabled', () => !slider()?.disabled && !num()?.disabled, 1500)
+      steps.push(`JPG picked: slider disabled ${slider()?.disabled}, field disabled ${num()?.disabled}`)
+      if (enabled) {
+        await setValue(slider(), '40')
+        moveOk = Boolean(await waitUntil('the field to follow the slider', () => num()?.value === '40' && savedQuality() === 40, 1500))
+        steps.push(`slider moved to 40: field ${JSON.stringify(num()?.value)}, saved ${savedQuality()}`)
+        await setValue(num(), '75')
+        typeOk = Boolean(await waitUntil('the slider to follow the field', () => slider()?.value === '75' && savedQuality() === 75, 1500))
+        steps.push(`typed 75: slider ${JSON.stringify(slider()?.value)}, saved ${savedQuality()}`)
+        await setValue(num(), '100')
+        await waitUntil('quality back to 100', () => savedQuality() === 100, 1500)
+      }
+      pop()?.querySelector('[data-ig="download-type"] [data-id="png"]')?.click()
+      backOk = Boolean(await waitUntil('PNG picked, both greyed out', () => slider()?.disabled && num()?.disabled, 1500))
+      steps.push(`PNG again: slider disabled ${slider()?.disabled}, field disabled ${num()?.disabled}, value ${slider()?.value}`)
+    }
+    check('settings: a quality slider from 1 to 100 beside the field, in step with it, saved, greyed out for PNG', pngOk && moveOk && typeOk && backOk, steps.join('; '))
+  }
   v.q('[data-ig="download-gear"]')?.click()
   await settle(30)
 
