@@ -13,8 +13,9 @@
 // Nothing touches the DOM, storage or the network at module load. register() reads ctx.storage, adds
 // the stylesheet and wires the contributions; the components do the rest.
 //
-// ctx.storage keys: `layout` (section order, collapsed flags and sizes) and `pendingRun` (the run that
-// is waiting, so a reloaded plugin resumes polling it).
+// ctx.storage keys: `layout` (section order, collapsed flags and sizes), `prefs` (`hideBars`, the
+// Hide section bars setting) and `pendingRun` (the run that is waiting, so a reloaded plugin resumes
+// polling it).
 
 import {
   Button,
@@ -33,7 +34,8 @@ import {
   ROUTES_AREA,
   SegmentedControl,
   Textarea,
-  Tip
+  Tip,
+  ToggleRow
 } from '@hermes/plugin-sdk'
 import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -48,6 +50,15 @@ const TITLEBAR_TOOLS_RIGHT = 'titleBar.tools.right'
 
 const STORAGE_LAYOUT = 'layout'
 const STORAGE_PENDING = 'pendingRun'
+const STORAGE_PREFS = 'prefs'
+
+// The title-bar tool's codicon, also the settings page's icon.
+const PLUGIN_ICON = 'symbol-color'
+const HIDE_BARS_LABEL = 'Hide section bars'
+const SHOW_BARS_LABEL = 'Show section bars'
+const HIDE_BARS_DESCRIPTION =
+  "Removes the bar at the top of each Image Gen section, so its content starts at the top; the section's icon and controls show in its top-right corner while the pointer is over it."
+const DEFAULT_PREFS = { hideBars: false }
 
 const RUN_ID = /^\d{8}-\d{6}-[0-9a-f]{8}$/
 const POLL_MS = 1000
@@ -132,6 +143,8 @@ const useStore = store => useSyncExternalStore(store.subscribe, store.get, store
 
 const S = {
   layout: createStore(defaultLayout()),
+  // Shared by the tab and the settings page, so a change in one shows at once in the other.
+  prefs: createStore({ ...DEFAULT_PREFS }),
   form: createStore({ ...DEFAULT_FORM }),
   inputs: createStore([]),
   // phase: idle | posting | running | done | failed
@@ -147,6 +160,7 @@ const runtime = { ctx: null, cancelPoll: null, closeTab: null, routeRegistered: 
 
 function resetState() {
   S.layout.set(defaultLayout())
+  S.prefs.set({ ...DEFAULT_PREFS })
   S.form.set({ ...DEFAULT_FORM })
   S.inputs.set([])
   S.run.set({ phase: 'idle' })
@@ -436,6 +450,15 @@ function updateLayout(change) {
 
   S.layout.set(next)
   storageSet(STORAGE_LAYOUT, next)
+}
+
+const normalizePrefs = raw => ({ hideBars: Boolean(raw && typeof raw === 'object' && raw.hideBars === true) })
+
+function setHideBars(on) {
+  const next = { ...S.prefs.get(), hideBars: Boolean(on) }
+
+  S.prefs.set(next)
+  storageSet(STORAGE_PREFS, next)
 }
 
 function toggleSection(id) {
@@ -1550,9 +1573,137 @@ const SECTION_ACTIONS = {
   history: HistoryActions
 }
 
-function Section({ def, collapsed, size, drop, dragging, onHeaderPointerDown, onResizePointerDown }) {
-  const Body = SECTION_BODIES[def.id]
+function SectionGrip({ def }) {
+  return jsx(Tip, {
+    label: 'Drag to move. Arrow keys move it too.',
+    children: jsx('span', {
+      className: 'ig-grip',
+      role: 'button',
+      tabIndex: 0,
+      'aria-label': `Move ${def.label}`,
+      'data-ig': 'drag',
+      onKeyDown: event => {
+        if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
+          event.preventDefault()
+          nudgeSection(def.id, -1)
+        } else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
+          event.preventDefault()
+          nudgeSection(def.id, 1)
+        }
+      },
+      children: jsx(Icon, { name: 'gripper' })
+    })
+  })
+}
+
+// The section's bar. Bars shown: caret and icon (the collapse button), the name, the section's
+// buttons and the drag handle. Bars hidden: a cluster in the top-right corner, shown while the
+// pointer is over the section, with the icon, the section's buttons, the collapse arrow and the drag
+// handle; a collapsed section keeps a thin strip whose icon opens it again.
+function SectionHead({ def, collapsed, hideBars, onHeaderPointerDown }) {
   const Actions = SECTION_ACTIONS[def.id]
+  const actions = Actions && !collapsed ? jsx('div', { className: 'ig-head-actions', children: jsx(Actions, {}) }, 'a') : null
+  const onPointerDown = event => onHeaderPointerDown(event, def.id)
+
+  if (hideBars && collapsed) {
+    return jsxs('header', {
+      className: 'ig-head ig-strip',
+      onPointerDown,
+      children: [
+        jsx(
+          Tip,
+          {
+            label: `Open ${def.label}`,
+            children: jsx('button', {
+              type: 'button',
+              className: 'ig-head-toggle',
+              'aria-label': `Open ${def.label}`,
+              'aria-expanded': false,
+              'data-ig': 'collapse',
+              onClick: () => toggleSection(def.id),
+              children: jsx(Icon, { name: def.icon })
+            })
+          },
+          't'
+        ),
+        jsx('div', { className: 'ig-head-fill' }, 'f'),
+        jsx(SectionGrip, { def }, 'g')
+      ]
+    })
+  }
+
+  if (hideBars) {
+    return jsxs('header', {
+      className: 'ig-head ig-cluster',
+      onPointerDown,
+      children: [
+        jsx(
+          Tip,
+          {
+            label: def.label,
+            children: jsx('span', {
+              className: 'ig-cluster-icon',
+              role: 'img',
+              tabIndex: 0,
+              'aria-label': def.label,
+              'data-ig': 'section-icon',
+              children: jsx(Icon, { name: def.icon })
+            })
+          },
+          'i'
+        ),
+        actions,
+        jsx(
+          Tip,
+          {
+            label: 'Collapse',
+            children: jsx('button', {
+              type: 'button',
+              className: 'ig-head-toggle ig-cluster-caret',
+              'aria-label': `Collapse ${def.label}`,
+              'aria-expanded': true,
+              'data-ig': 'collapse',
+              onClick: () => toggleSection(def.id),
+              children: jsx(DisclosureCaret, { open: true })
+            })
+          },
+          'c'
+        ),
+        jsx(SectionGrip, { def }, 'g')
+      ]
+    })
+  }
+
+  return jsxs('header', {
+    className: 'ig-head',
+    onPointerDown,
+    children: [
+      jsx(
+        Tip,
+        {
+          label: def.label,
+          children: jsxs('button', {
+            type: 'button',
+            className: 'ig-head-toggle',
+            'aria-label': def.label,
+            'aria-expanded': !collapsed,
+            'data-ig': 'collapse',
+            onClick: () => toggleSection(def.id),
+            children: [jsx(DisclosureCaret, { open: !collapsed }, 'c'), jsx(Icon, { name: def.icon }, 'i')]
+          })
+        },
+        't'
+      ),
+      jsx('span', { className: 'ig-head-name', 'data-ig': 'section-name', children: def.label }, 'n'),
+      jsx('div', { className: 'ig-head-fill' }, 'f'),
+      actions,
+      jsx(SectionGrip, { def }, 'g')
+    ]
+  })
+}
+
+function Section({ def, collapsed, hideBars, size, drop, dragging, onHeaderPointerDown, onResizePointerDown }) {
+  const Body = SECTION_BODIES[def.id]
   const height = size?.h ?? def.height
   const style = { flex: size?.w ? `0 1 ${size.w}px` : `1 1 ${def.basis}px` }
 
@@ -1565,46 +1716,7 @@ function Section({ def, collapsed, size, drop, dragging, onHeaderPointerDown, on
     'aria-label': def.label,
     style,
     children: [
-      jsxs('header', {
-        className: 'ig-head',
-        onPointerDown: event => onHeaderPointerDown(event, def.id),
-        children: [
-          jsx(Tip, {
-            label: def.label,
-            children: jsxs('button', {
-              type: 'button',
-              className: 'ig-head-toggle',
-              'aria-label': def.label,
-              'aria-expanded': !collapsed,
-              'data-ig': 'collapse',
-              onClick: () => toggleSection(def.id),
-              children: [jsx(DisclosureCaret, { open: !collapsed }, 'c'), jsx(Icon, { name: def.icon }, 'i')]
-            })
-          }),
-          jsx('div', { className: 'ig-head-fill' }),
-          Actions && !collapsed ? jsx('div', { className: 'ig-head-actions', children: jsx(Actions, {}) }) : null,
-          jsx(Tip, {
-            label: 'Drag to move. Arrow keys move it too.',
-            children: jsx('span', {
-              className: 'ig-grip',
-              role: 'button',
-              tabIndex: 0,
-              'aria-label': `Move ${def.label}`,
-              'data-ig': 'drag',
-              onKeyDown: event => {
-                if (event.key === 'ArrowUp' || event.key === 'ArrowLeft') {
-                  event.preventDefault()
-                  nudgeSection(def.id, -1)
-                } else if (event.key === 'ArrowDown' || event.key === 'ArrowRight') {
-                  event.preventDefault()
-                  nudgeSection(def.id, 1)
-                }
-              },
-              children: jsx(Icon, { name: 'gripper' })
-            })
-          })
-        ]
-      }),
+      jsx(SectionHead, { def, collapsed, hideBars, onHeaderPointerDown }, 'head'),
       collapsed
         ? null
         : jsx('div', {
@@ -1625,8 +1737,44 @@ function Section({ def, collapsed, size, drop, dragging, onHeaderPointerDown, on
   })
 }
 
+function BarsToggle() {
+  const { hideBars } = useStore(S.prefs)
+  const label = hideBars ? SHOW_BARS_LABEL : HIDE_BARS_LABEL
+
+  return jsx('div', {
+    className: 'ig-bars-toggle',
+    children: jsx(Tip, {
+      label,
+      children: jsx(Button, {
+        type: 'button',
+        variant: 'ghost',
+        size: 'icon-xs',
+        className: 'ig-bars-toggle-button',
+        'aria-label': label,
+        'aria-pressed': hideBars,
+        'data-ig': 'bars-toggle',
+        onClick: () => setHideBars(!hideBars),
+        children: jsx(Icon, { name: 'layout-menubar' })
+      })
+    })
+  })
+}
+
+// Settings → Plugins → Image Gen: one switch, the same setting as the tab's toggle.
+function SettingsPage() {
+  const { hideBars } = useStore(S.prefs)
+
+  return jsx(ToggleRow, {
+    checked: hideBars,
+    label: HIDE_BARS_LABEL,
+    description: HIDE_BARS_DESCRIPTION,
+    onChange: on => setHideBars(on)
+  })
+}
+
 function ImageGenView() {
   const layout = useStore(S.layout)
+  const { hideBars } = useStore(S.prefs)
   const grid = useRef(null)
   const [drag, setDrag] = useState(null) // { id, over, drop }
   const [live, setLive] = useState(null) // { id, w, h } while a resize is under way
@@ -1755,29 +1903,42 @@ function ImageGenView() {
   }
 
   return jsxs('div', {
-    className: cx('ig-root', (drag || live) && 'is-dragging'),
-    'data-plugin': ID,
+    className: 'ig-tab',
+    'data-ig': 'tab',
     children: [
-      jsx('div', {
-        className: 'ig-grid',
-        ref: grid,
-        children: layout.order.map(id =>
-          jsx(
-            Section,
-            {
-              def: SECTION_BY_ID[id],
-              collapsed: Boolean(layout.collapsed[id]),
-              size: live?.id === id ? live : layout.sizes[id],
-              drop: drag?.over === id ? drag.drop : null,
-              dragging: drag?.id === id,
-              onHeaderPointerDown,
-              onResizePointerDown
-            },
-            id
-          )
-        )
-      }),
-      jsx(DetailDialog, {})
+      jsxs(
+        'div',
+        {
+          className: cx('ig-root', (drag || live) && 'is-dragging', hideBars && 'ig-bars-hidden'),
+          'data-plugin': ID,
+          'data-bars': hideBars ? 'hidden' : 'shown',
+          children: [
+            jsx('div', {
+              className: 'ig-grid',
+              ref: grid,
+              children: layout.order.map(id =>
+                jsx(
+                  Section,
+                  {
+                    def: SECTION_BY_ID[id],
+                    collapsed: Boolean(layout.collapsed[id]),
+                    hideBars,
+                    size: live?.id === id ? live : layout.sizes[id],
+                    drop: drag?.over === id ? drag.drop : null,
+                    dragging: drag?.id === id,
+                    onHeaderPointerDown,
+                    onResizePointerDown
+                  },
+                  id
+                )
+              )
+            }),
+            jsx(DetailDialog, {})
+          ]
+        },
+        'root'
+      ),
+      jsx(BarsToggle, {}, 'toggle')
     ]
   })
 }
@@ -1790,7 +1951,13 @@ const renderView = () => jsx(ImageGenView, {})
 // (`font: inherit`, `--font-mono`), so the view follows the Hermes theme. No colour literals.
 
 const CSS = `
-.ig-root{height:100%;min-height:0;overflow:auto;box-sizing:border-box;padding:12px;color:var(--ui-text-primary);font:inherit;font-size:13px}
+.ig-tab{position:relative;height:100%;min-height:0;display:flex;flex-direction:column}
+.ig-root{flex:1 1 0;min-height:0;overflow:auto;box-sizing:border-box;padding:12px 12px 52px;color:var(--ui-text-primary);font:inherit;font-size:13px}
+.ig-bars-toggle{position:absolute;right:14px;bottom:10px;z-index:6}
+.ig-bars-toggle-button{background:var(--dt-card);box-shadow:inset 0 0 0 1px var(--dt-border)}
+.ig-bars-toggle-button:hover{background:var(--dt-card);color:var(--ui-text-primary)}
+.ig-bars-toggle-button[aria-pressed="true"]{color:var(--ui-accent)}
+.ig-bars-toggle-button:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .ig-root.is-dragging,.ig-root.is-dragging *{user-select:none}
 .ig-grid{display:flex;flex-wrap:wrap;align-items:flex-start;gap:12px}
 .ig-section{position:relative;box-sizing:border-box;min-width:${MIN_W}px;max-width:100%;display:flex;flex-direction:column;border:1px solid var(--ui-stroke-tertiary);border-radius:8px}
@@ -1805,6 +1972,13 @@ const CSS = `
 .ig-head-toggle{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 6px;border:0;border-radius:4px;background:transparent;color:var(--ui-text-secondary);font:inherit;cursor:pointer}
 .ig-head-toggle:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
 .ig-head-fill{flex:1;align-self:stretch}
+.ig-head-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 2px;font-size:12px;font-weight:500;color:var(--ui-text-secondary)}
+.ig-bars-hidden .ig-cluster{position:absolute;top:4px;right:4px;z-index:5;min-height:0;gap:1px;padding:1px 2px;border:1px solid var(--dt-border);border-radius:6px;background:var(--dt-card);visibility:hidden}
+.ig-bars-hidden .ig-section:hover>.ig-cluster,.ig-bars-hidden .ig-section.is-dragging>.ig-cluster,.ig-bars-hidden .ig-section:has(>.ig-cluster :focus-visible)>.ig-cluster{visibility:visible}
+.ig-cluster .ig-head-toggle{height:22px;padding:0 5px}
+.ig-cluster-icon{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:3px;color:var(--ui-text-secondary)}
+.ig-cluster-icon:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.ig-bars-hidden .ig-strip{min-height:24px;padding:0 3px}
 .ig-head-actions{display:inline-flex;align-items:center;gap:2px}
 .ig-grip{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:4px;color:var(--ui-text-quaternary);cursor:grab}
 .ig-grip:hover{color:var(--ui-text-secondary);background:var(--ui-control-hover-background)}
@@ -1920,7 +2094,16 @@ export default {
     runtime.routeRegistered = false
     resetState()
     S.layout.set(normalizeLayout(storageGet(STORAGE_LAYOUT, null)))
+    S.prefs.set(normalizePrefs(storageGet(STORAGE_PREFS, null)))
     installStyle(ctx)
+
+    // Settings → Plugins → Image Gen. `?.` keeps the plugin loading on hosts without settings pages.
+    const removeSettingsPage = ctx.registerSettingsPage?.({
+      id: 'settings',
+      title: TITLE,
+      icon: PLUGIN_ICON,
+      render: () => jsx(SettingsPage, {})
+    })
 
     // No openWorkspace on this desktop: the view lives on a page in the routes area instead.
     if (typeof host?.openWorkspace !== 'function') {
@@ -1933,7 +2116,7 @@ export default {
       data: {
         id: `${ID}.open`,
         label: TITLE,
-        icon: jsx(Codicon, { name: 'symbol-color' }),
+        icon: jsx(Codicon, { name: PLUGIN_ICON }),
         onSelect: () => openTab()
       }
     })
@@ -1970,6 +2153,12 @@ export default {
     ctx.onDispose?.(() => {
       runtime.cancelPoll?.()
       runtime.cancelPoll = null
+
+      try {
+        removeSettingsPage?.()
+      } catch {
+        // The host already removed it.
+      }
 
       const close = runtime.closeTab
 

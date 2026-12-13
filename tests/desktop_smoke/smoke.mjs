@@ -201,7 +201,9 @@ if (!plugin || typeof plugin.register !== 'function') finish()
 
 function makeCtx(backend) {
   const store = {}
-  const ctx = { contributions: [], disposers: [], restLog: [], store }
+  // settingsPages: the live Settings → Plugins entries, as the registry holds them. onDisposeFns:
+  // the plugin's own ctx.onDispose callbacks, kept apart so a check can run them alone.
+  const ctx = { contributions: [], disposers: [], onDisposeFns: [], settingsPages: [], restLog: [], store }
   const track = fn => {
     ctx.disposers.push(fn)
     return fn
@@ -216,11 +218,21 @@ function makeCtx(backend) {
       cs.forEach(c => ctx.contributions.push(c))
       return track(() => {})
     },
+    // Like contrib/plugin.ts: the page becomes a registry entry, and the returned disposer (also
+    // tracked for unload) removes it. Removing twice is harmless.
     registerSettingsPage: page => {
-      ctx.contributions.push({ id: page.id, area: 'settings.plugins', page })
-      return track(() => {})
+      const entry = { id: page.id, area: 'settings.plugins', page }
+      ctx.contributions.push(entry)
+      ctx.settingsPages.push(entry)
+      return track(() => {
+        const i = ctx.settingsPages.indexOf(entry)
+        if (i >= 0) ctx.settingsPages.splice(i, 1)
+      })
     },
-    onDispose: fn => void track(fn),
+    onDispose: fn => {
+      ctx.onDisposeFns.push(fn)
+      track(fn)
+    },
     onEvent: () => track(() => {}),
     onRequest: () => track(() => {}),
     setTimeout: (fn, ms) => {
@@ -386,6 +398,44 @@ async function renderInDom(name, renderFn, backend) {
   const panes = ctx.contributions.filter(c => c.area === surface.constants.PANES_AREA)
   check('registers no side pane', panes.length === 0, panes.map(c => `${c.id} (${c.data?.placement})`).join(', '))
 
+  // Settings → Plugins: one page titled like the plugin, with the title-bar tool's codicon.
+  const pages = [...ctx.settingsPages]
+  const sp = pages[0]?.page
+  const toolIcon = tool?.data?.icon?.props?.name
+  check(
+    'settings page registers with its title',
+    pages.length === 1 && sp && sp.title === 'Image Gen' && typeof sp.render === 'function' && typeof sp.id === 'string',
+    sp ? `id ${JSON.stringify(sp.id)}, title ${JSON.stringify(sp.title)}, icon ${JSON.stringify(sp.icon)}, render ${typeof sp.render}` : `${pages.length} settings pages`
+  )
+  check('settings page uses the title-bar tool icon', sp && toolIcon && sp.icon === toolIcon, `page ${JSON.stringify(sp?.icon)}, tool ${JSON.stringify(toolIcon)}`)
+  if (sp && typeof sp.render === 'function') {
+    const errors = []
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container, { onUncaughtError: e => errors.push(String(e?.message || e)), onCaughtError: e => errors.push(String(e?.message || e)) })
+    try {
+      root.render(React.createElement(sp.render))
+    } catch (e) {
+      errors.push(String(e?.message || e))
+    }
+    await settle(50)
+    const sw = container.querySelector('[role=switch]')
+    const before = sw?.getAttribute('aria-checked')
+    sw?.click()
+    await settle(50)
+    const after = container.querySelector('[role=switch]')?.getAttribute('aria-checked')
+    const saved = Object.entries(ctx.store).map(([k, v]) => `${k}=${v}`).join(', ')
+    check(
+      'settings page: one Hide section bars switch, off by default, saved when turned on',
+      errors.length === 0 && sw && sw.getAttribute('aria-label') === 'Hide section bars' && before === 'false' && after === 'true' && /true/.test(saved),
+      errors[0] || `label ${JSON.stringify(sw?.getAttribute('aria-label'))}, checked ${before} -> ${after}, storage ${saved || 'empty'}`
+    )
+    sw && container.querySelector('[role=switch]')?.click()
+    await settle(30)
+    root.unmount()
+    container.remove()
+  }
+
   const run = (label, fn) => {
     try {
       fn()
@@ -418,7 +468,16 @@ async function renderInDom(name, renderFn, backend) {
     }
   }
   let disposeErr = null
-  for (const fn of ctx.disposers) {
+  // The plugin's own dispose callbacks first: they must take the settings page down themselves.
+  for (const fn of ctx.onDisposeFns) {
+    try {
+      fn()
+    } catch (e) {
+      disposeErr = e
+    }
+  }
+  check('dispose removes the settings page', pages.length === 1 && ctx.settingsPages.length === 0, `${pages.length} registered, ${ctx.settingsPages.length} left after the plugin's onDispose callbacks`)
+  for (const fn of ctx.disposers.filter(d => !ctx.onDisposeFns.includes(d))) {
     try {
       fn()
     } catch (e) {

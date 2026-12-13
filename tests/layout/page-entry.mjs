@@ -15,7 +15,7 @@ import { jsx, jsxs } from 'react/jsx-runtime'
 import { atom } from 'nanostores'
 import { useStore } from '@nanostores/react'
 import surface from 'harness:surface'
-import { buildNamespace, Codicon, createPluginI18n, setClipboardSink, Tip } from './sdk-standins.mjs'
+import { buildNamespace, Codicon, createPluginI18n, setClipboardSink, SettingsContent, Tip } from './sdk-standins.mjs'
 import { createFakeBackend } from './fake-backend.mjs'
 
 const params = new URLSearchParams(location.search)
@@ -58,6 +58,7 @@ const $contribs = atom([])
 const $workspace = atom(null) // { id, title, render, onClose, n }
 const $route = atom(null)
 const $toasts = atom([])
+const $settings = atom(null) // null: closed; { entry }: Settings → Plugins, an entry id or the list
 
 const toast = (message, kind = 'info') => {
   H.toasts.push({ kind, message })
@@ -144,7 +145,9 @@ const ctx = {
     const ds = cs.map(register)
     return () => ds.forEach(d => d())
   },
-  registerSettingsPage: () => track(() => {}),
+  registerSettingsPage: page =>
+    // contrib/settings-pages.ts settingsPageContribution(): the same contribution shape.
+    register({ area: 'settings.plugins', id: page.id, title: page.title, order: page.order, render: page.render, data: { children: page.children ?? [], icon: page.icon } }),
   onDispose: fn => void track(fn),
   onEvent: () => track(() => {}),
   onRequest: () => track(() => {}),
@@ -242,7 +245,62 @@ function Titlebar() {
           c.id
         )
       ),
-      jsx('span', { className: 'inline-grid size-7 place-items-center text-(--ui-text-tertiary)', children: jsx(Codicon, { name: 'settings-gear' }) })
+      jsx('button', {
+        type: 'button',
+        'aria-label': 'Settings',
+        'data-harness-settings': '',
+        className: 'inline-grid size-7 place-items-center rounded-[4px] text-(--ui-text-tertiary) hover:bg-(--ui-control-hover-background)',
+        onClick: () => $settings.set($settings.get() ? null : { entry: null }),
+        children: jsx(Codicon, { name: 'settings-gear' })
+      })
+    ]
+  })
+}
+
+// Settings → Plugins, shown beside the workspace so a change shows in the open tab at the same
+// time. The entry list copies PluginSettingsOverview's rows (app/settings/plugin-settings.tsx), and
+// a page renders inside SettingsContent as PluginSettingsPane does.
+function SettingsArea() {
+  const settings = useStore($settings)
+  const contribs = useStore($contribs)
+  if (!settings) return null
+  const entries = contribs.filter(c => c.area === 'settings.plugins' && c.title && typeof c.render === 'function')
+  const entry = settings.entry ? entries.find(c => c.id === settings.entry) : null
+  return jsxs('aside', {
+    // Inline width: the page's CSS has only the app's own classes, and the app has no w-[34rem].
+    className: 'flex shrink-0 flex-col border-l border-(--ui-stroke-tertiary) bg-(--ui-bg-editor)',
+    style: { width: '34rem' },
+    'data-harness-settings-area': '',
+    children: [
+      jsx('div', {
+        className: 'flex h-8 shrink-0 items-center gap-1.5 border-b border-(--ui-stroke-tertiary) px-3 text-xs text-(--ui-text-secondary)',
+        children: ['Settings', ' › ', 'Plugins', entry ? ` › ${entry.title}` : ''].join('')
+      }),
+      entry
+        ? jsx(SettingsContent, { children: jsx(Boundary, { children: jsx(entry.render, {}) }, entry.id) })
+        : jsx(SettingsContent, {
+            children: jsx('div', {
+              className: 'mt-2 grid overflow-hidden rounded-lg border border-(--ui-stroke-tertiary)',
+              children: entries.map(c =>
+                jsxs(
+                  'button',
+                  {
+                    type: 'button',
+                    className:
+                      'flex min-h-11 items-center gap-3 border-b border-(--ui-stroke-tertiary) px-3 text-left transition-colors last:border-b-0 hover:bg-(--chrome-action-hover)',
+                    'data-testid': `plugin-settings-row-desktop:${c.id}`,
+                    onClick: () => $settings.set({ entry: c.id }),
+                    children: [
+                      jsx(Codicon, { name: c.data?.icon ?? 'plug', className: 'size-4 shrink-0 text-(--ui-text-tertiary)' }, 'i'),
+                      jsx('span', { className: 'min-w-0 flex-1 truncate text-[length:var(--conversation-text-font-size)]', children: c.title }, 't'),
+                      jsx(Codicon, { name: 'chevron-right', size: '0.8rem', className: 'text-(--ui-text-tertiary)' }, 'c')
+                    ]
+                  },
+                  c.id
+                )
+              )
+            })
+          })
     ]
   })
 }
@@ -304,7 +362,7 @@ function Shell() {
   return jsxs('div', {
     className: 'flex h-screen flex-col overflow-hidden bg-background text-foreground',
     style: { fontFamily: 'var(--dt-font-sans)' },
-    children: [jsx(Titlebar, {}), jsxs('div', { className: 'flex min-h-0 flex-1', children: [jsx(Sidebar, {}), jsx(Workspace, {})] }), jsx(Toasts, {})]
+    children: [jsx(Titlebar, {}), jsxs('div', { className: 'flex min-h-0 flex-1', children: [jsx(Sidebar, {}), jsx(Workspace, {}), jsx(SettingsArea, {})] }), jsx(Toasts, {})]
   })
 }
 
@@ -521,6 +579,54 @@ H.probe = {
     for (const el of [root, ...root.querySelectorAll('*')]) {
       if (el.scrollTop && !inDialog(el) && el.clientHeight >= root.clientHeight * 0.5) el.scrollTop = 0
     }
+  },
+  // To the end of the view's own scroll box.
+  scrollEnd: () => {
+    const root = wsRoot()
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+      if (!inDialog(el) && el.clientHeight >= root.clientHeight * 0.5 && el.scrollHeight > el.clientHeight + 1) el.scrollTop = el.scrollHeight
+    }
+  },
+  // Section bars: the mode on the view's root, the tab toggle, and per section its bar (header),
+  // whether the bar is visible and takes space, the name it shows and where the content starts.
+  bars: () => {
+    const root = wsRoot()
+    const view = root?.querySelector('[data-bars]')
+    const toggle = root?.querySelector('[data-ig=\"bars-toggle\"]')
+    return {
+      mode: view?.getAttribute('data-bars') ?? null,
+      toggle: toggle ? { rect: rectOf(toggle), label: labelOf(toggle), pressed: toggle.getAttribute('aria-pressed') } : null,
+      sections: findSections().list.map(s => {
+        const head = s.el.querySelector(':scope > header')
+        const body = s.el.querySelector(':scope > .ig-body')
+        const cs = head ? getComputedStyle(head) : null
+        return {
+          key: s.key,
+          rect: s.rect,
+          collapsed: s.el.getAttribute('data-collapsed') === 'true',
+          head: head ? rectOf(head) : null,
+          headVisible: Boolean(cs && cs.visibility === 'visible' && cs.display !== 'none' && Number(cs.opacity) > 0.5),
+          headInFlow: Boolean(cs && cs.position !== 'absolute' && cs.position !== 'fixed'),
+          name: s.el.querySelector('[data-ig=\"section-name\"]')?.textContent ?? null,
+          nameVisible: (() => {
+            const n = s.el.querySelector('[data-ig=\"section-name\"]')
+            return Boolean(n && n.getBoundingClientRect().width > 0 && getComputedStyle(n).visibility === 'visible')
+          })(),
+          bodyTop: body ? Math.round(body.getBoundingClientRect().top - s.el.getBoundingClientRect().top) : null
+        }
+      })
+    }
+  },
+  // Center of an element inside a section's bar, by data-ig name, without scrolling.
+  inHead: (key, ig) => {
+    const sec = sectionEl(key)
+    const el = sec?.el.querySelector(`:scope > header [data-ig=\"${ig}\"]`)
+    return el ? { ...centerOf(el, { scroll: false }), how: describe(el) } : null
+  },
+  settingsSwitch: () => {
+    const area = document.querySelector('[data-harness-settings-area]')
+    const sw = area?.querySelector('[role=switch]')
+    return sw ? { ...centerOf(sw, { scroll: false }), checked: sw.getAttribute('aria-checked'), label: sw.getAttribute('aria-label') } : null
   }
 }
 

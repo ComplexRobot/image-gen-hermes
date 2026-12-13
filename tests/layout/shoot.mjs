@@ -240,10 +240,12 @@ async function buildPage(surface) {
 // ---------------------------------------------------------------------------------------------
 // DevTools over --remote-debugging-pipe
 
-function startBrowser() {
+function startBrowser(reuseDir = null) {
   const bin = BROWSERS[opt.browser]
   if (!bin || !fs.existsSync(bin)) throw new Error(`no Chromium binary for --browser ${opt.browser} at ${bin}`)
-  userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'image-gen-layout-chrome-'))
+  // A restart passes the same profile folder back in, so the page's localStorage is the one the
+  // last Chromium wrote to disk.
+  userDataDir = reuseDir || fs.mkdtempSync(path.join(os.tmpdir(), 'image-gen-layout-chrome-'))
   const args = [
     '--headless',
     '--remote-debugging-pipe',
@@ -262,10 +264,12 @@ function startBrowser() {
     `--window-size=1440,${opt.height}`
   ]
   browser = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'], detached: true })
+  const proc = browser
   const stderr = []
   browser.stdio[2].on('data', d => stderr.push(String(d)))
+  const exited = new Promise(r => proc.on('exit', code => r(code)))
   browser.on('exit', code => {
-    if (!cleaned) console.error(`Chromium exited (${code}). ${stderr.join('').slice(-800)}`)
+    if (!cleaned && !proc.quitting) console.error(`Chromium exited (${code}). ${stderr.join('').slice(-800)}`)
   })
   const writer = browser.stdio[3]
   const reader = browser.stdio[4]
@@ -297,7 +301,22 @@ function startBrowser() {
     listeners.add(l)
     return () => listeners.delete(l)
   }
-  return { send, on }
+  // Quit this Chromium completely, as a user quits the app: Browser.close, then wait for the
+  // process to exit and for no process naming the profile folder to be left. The folder stays.
+  const quit = async () => {
+    proc.quitting = true
+    const dir = userDataDir
+    send('Browser.close').catch(() => {})
+    const code = await Promise.race([exited, sleep(10000).then(() => 'timeout')])
+    let left = []
+    for (let i = 0; i < 50; i++) {
+      left = processesOf(dir).filter(p => p !== process.pid)
+      if (!left.length) break
+      await sleep(100)
+    }
+    return { code, left }
+  }
+  return { send, on, quit }
 }
 
 const sleep = ms => new Promise(r => setTimeout(r, ms))
@@ -372,9 +391,13 @@ async function openPage(cdp) {
     off()
     return how
   }
-  const screenshot = async (file, clip) => {
+  // `hold`: { pointer: {x, y}, ready: expression } keeps the pointer at that spot (a hover state)
+  // instead of moving it off the view, and waits for `ready` before the picture.
+  const screenshot = async (file, clip, hold) => {
     // Pointer off the view (no hover state left from the last click), transitions finished.
-    await mouse('mouseMoved', 110, opt.height - 12)
+    if (hold?.pointer) await mouse('mouseMoved', hold.pointer.x, hold.pointer.y)
+    else await mouse('mouseMoved', 110, opt.height - 12)
+    if (hold?.ready) await waitFor('the held state before the screenshot', hold.ready, 4000)
     await evaluate(
       `new Promise(r => { const end = Date.now() + 1500; const tick = () => (document.getAnimations().every(a => a.playState !== 'running' || a.effect?.getComputedTiming?.().iterations === Infinity) || Date.now() > end) ? r(true) : setTimeout(tick, 50); tick() })`
     )
@@ -420,6 +443,60 @@ async function settle(page) {
 }
 
 const order = async page => (await page.evaluate(P('sections()'))).list.map(s => s.key)
+
+// Section bars helpers. The names are the section labels plugin.js gives each section.
+const SECTION_NAMES = { prompt: 'Prompt', inputs: 'Input images', output: 'Latest output', api: 'API output', quota: 'Image quota', history: 'History' }
+const barsOf = page => page.evaluate(P('bars()'))
+const headOf = key => `${P('bars()')}.sections.find(s => s.key === ${J(key)})`
+const offView = page => page.mouse('mouseMoved', 110, opt.height - 12)
+
+async function clickToggle(page) {
+  const b = await barsOf(page)
+  if (!b.toggle) throw new Error('no section bars toggle in the tab')
+  const p = { x: Math.round(b.toggle.rect.x + b.toggle.rect.w / 2), y: Math.round(b.toggle.rect.y + b.toggle.rect.h / 2) }
+  await page.click(p)
+  return b.toggle
+}
+
+// Turn Hide section bars on with the tab's toggle, as a user would, and wait for every bar to go.
+async function hideBars(page, notes) {
+  const before = await clickToggle(page)
+  await page.waitFor('the section bars to hide', `${P('bars()')}.mode === 'hidden'`, 3000)
+  await offView(page)
+  await page.waitFor('every bar to leave the layout', `${P('bars()')}.sections.every(s => s.collapsed || (!s.headVisible && !s.headInFlow))`, 3000)
+  notes?.push(`clicked the tab toggle (tooltip ${J(before.label)}): bars hidden`)
+}
+
+// Put the pointer on a section's middle and wait until its corner cluster is visible.
+async function hoverSection(page, key) {
+  const p = await page.evaluate(P(`point('section', ${J(key)})`))
+  if (!p) throw new Error(`no ${key} section`)
+  const at = { x: p.x, y: Math.round(p.rect.y + Math.min(p.rect.h / 2, 120)) }
+  await page.mouse('mouseMoved', at.x, at.y)
+  await page.waitFor(`the ${key} section's cluster to show`, `${headOf(key)}?.headVisible === true`, 3000)
+  return { ...at, rect: p.rect }
+}
+
+// One snapshot of the four things a user arranges: order, collapsed sections, one section's size,
+// and the bars setting.
+const arrangement = (page, resizedKey) =>
+  page.evaluate(
+    `(() => { const b = ${P('bars()')}; const r = b.sections.find(s => s.key === ${J(resizedKey)}); return { order: b.sections.map(s => s.key).join(', '), collapsed: b.sections.filter(s => s.collapsed).map(s => s.key).join(', ') || 'none', size: r ? r.rect.w + 'x' + r.rect.h : 'missing', bars: b.mode } })()`
+  )
+function compareArrangement(expected, got, notes, when) {
+  const lost = []
+  for (const [k, label] of [['order', 'section order'], ['collapsed', 'collapsed sections'], ['size', 'resized section size'], ['bars', 'Hide section bars']]) {
+    const ok = expected[k] === got[k]
+    notes.push(`${when}: ${label} ${ok ? 'came back' : 'LOST'} (saved ${J(expected[k])}, now ${J(got[k])})`)
+    if (!ok) lost.push(label)
+  }
+  if (lost.length) throw new Error(`${when}: not restored: ${lost.join(', ')}`)
+}
+
+// Wait for the view to show its sections after an open, with the bar mode known.
+async function viewReady(page) {
+  await page.waitFor('the view to show its sections', `${P('bars()')}.sections.length === 6`, 5000)
+}
 
 function scenarios(ctx) {
   const { url, inputFiles } = ctx
@@ -635,6 +712,238 @@ function scenarios(ctx) {
         notes.push(`without host.openWorkspace the title-bar button opened ${J(ws)}`)
         if (!ws?.route) throw new Error('no route page opened')
       }
+    },
+    {
+      name: 'bars-with-names',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const b = await barsOf(page)
+        notes.push(`bar mode ${J(b.mode)}; names: ${b.sections.map(s => `${s.key}=${J(s.name)}${s.nameVisible ? '' : ' (not visible)'}`).join(', ')}`)
+        notes.push(`tab toggle: ${b.toggle ? `tooltip ${J(b.toggle.label)}, pressed ${b.toggle.pressed}, at ${b.toggle.rect.x},${b.toggle.rect.y} ${b.toggle.rect.w}x${b.toggle.rect.h}` : 'missing'}`)
+        if (b.mode !== 'shown') throw new Error(`expected the bars shown by default, the view says ${J(b.mode)}`)
+        const bad = b.sections.filter(s => s.name !== SECTION_NAMES[s.key] || !s.nameVisible || !s.headVisible || !s.headInFlow)
+        if (bad.length) throw new Error(`bars without their visible name: ${bad.map(s => s.key).join(', ')}`)
+        if (!b.toggle || b.toggle.label !== 'Hide section bars') throw new Error(`the tab toggle should offer "Hide section bars", it says ${J(b.toggle?.label)}`)
+      }
+    },
+    {
+      name: 'bars-hidden',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        await hideBars(page, notes)
+        // A section's content starts at its top edge: only the 1 px border above the body.
+        await page.waitFor('every section to start with its content', `${P('bars()')}.sections.every(s => s.bodyTop !== null && s.bodyTop <= 2)`, 3000)
+        const b = await barsOf(page)
+        notes.push(`content offset from each section's top: ${b.sections.map(s => `${s.key} ${s.bodyTop}px`).join(', ')}`)
+      }
+    },
+    {
+      name: 'hover-cluster',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        await hideBars(page)
+        const key = 'output'
+        await page.waitFor('the latest output image', `(${P("images('output')")} || []).some(i => i.complete)`, 5000)
+        const at = await hoverSection(page, key)
+        const s = (await barsOf(page)).sections.find(x => x.key === key)
+        const parts = {}
+        for (const ig of ['section-icon', 'output-download', 'collapse', 'drag']) parts[ig] = await page.evaluate(P(`inHead(${J(key)}, ${J(ig)})`))
+        const right = s.rect.x + s.rect.w - (s.head.x + s.head.w)
+        const top = s.head.y - s.rect.y
+        notes.push(`cluster ${s.head.w}x${s.head.h} at ${right}px from the section's right edge and ${top}px from its top; holds ${Object.entries(parts).map(([k, v]) => `${k} ${v ? 'yes' : 'NO'}`).join(', ')}`)
+        const order = Object.values(parts).map(p => p?.x ?? -1)
+        if (Object.values(parts).some(p => !p)) throw new Error('the cluster lacks part of the icon, the section buttons, the collapse arrow or the drag handle')
+        if (right > 12 || top > 12 || right < 0 || top < 0) throw new Error('the cluster is not in the top-right corner')
+        if (order.some((x, i) => i && x <= order[i - 1])) notes.push(`WARNING: cluster parts out of the order icon, buttons, arrow, handle: ${J(order)}`)
+        return {
+          hold: { pointer: at, ready: `${headOf(key)}?.headVisible === true` },
+          clip: { x: Math.max(0, s.rect.x - 10), y: Math.max(0, s.rect.y - 10), width: s.rect.w + 20, height: Math.min(s.rect.h, 420) + 20, scale: 2 }
+        }
+      }
+    },
+    {
+      name: 'collapsed-bars-hidden',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        await hideBars(page)
+        for (const key of ['prompt', 'quota', 'history']) {
+          await hoverSection(page, key)
+          const p = await page.evaluate(P(`inHead(${J(key)}, 'collapse')`))
+          if (!p) throw new Error(`no collapse arrow in the ${key} cluster`)
+          await page.click(p)
+          await page.waitFor(`the ${key} section to collapse`, `${headOf(key)}?.collapsed === true`, 3000)
+        }
+        await offView(page)
+        await page.waitFor(
+          'the collapsed sections to show thin strips with the pointer away',
+          `${P('bars()')}.sections.filter(s => s.collapsed).every(s => s.headVisible && s.rect.h <= 36)`,
+          3000
+        )
+        // The strip's icon opens the section again (history), the other two stay as strips.
+        const strip = await page.evaluate(P(`inHead('history', 'collapse')`))
+        if (!strip) throw new Error('no icon button in the history strip')
+        await page.click(strip)
+        await page.waitFor('the history strip to open the section', `${headOf('history')}?.collapsed === false`, 3000)
+        await offView(page)
+        await page.waitFor('the reopened section to hide its bar again', `${headOf('history')}?.headVisible === false`, 3000)
+        await page.evaluate(P('scrollTop()'))
+        const b = await barsOf(page)
+        notes.push(`strips: ${b.sections.filter(s => s.collapsed).map(s => `${s.key} ${s.rect.w}x${s.rect.h}`).join(', ')}; history reopened from its strip's icon (${strip.how})`)
+      }
+    },
+    {
+      name: 'dragged-bars-hidden',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        await hideBars(page)
+        const before = await order(page)
+        const src = before[0]
+        const dst = before[2]
+        await hoverSection(page, src)
+        const from = await page.evaluate(P(`inHead(${J(src)}, 'drag')`))
+        if (!from) throw new Error(`no drag handle in the ${src} cluster`)
+        const target = await page.evaluate(P(`point('section', ${J(dst)})`))
+        const to = { x: Math.round(target.rect.x + target.rect.w * 0.75), y: Math.round(target.rect.y + Math.min(target.rect.h * 0.75, target.rect.h - 8)) }
+        const how = await page.drag(from, to)
+        await page.waitFor('the section order to change', `${J(before)}.join() !== ${P('sections()')}.list.map(s => s.key).join()`, 3000)
+        await offView(page)
+        await page.waitFor('the bars to stay hidden', `${P('bars()')}.mode === 'hidden' && ${P('bars()')}.sections.every(s => s.collapsed || !s.headVisible)`, 3000)
+        await page.evaluate(P('scrollTop()'))
+        notes.push(`dragged ${src} by its cluster's ${from.how} onto ${dst} with ${how} input; order before ${before.join(', ')}; after ${(await order(page)).join(', ')}`)
+      }
+    },
+    {
+      name: 'tab-toggle',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const seen = []
+        for (const want of ['hidden', 'shown', 'hidden']) {
+          const t = await clickToggle(page)
+          await page.waitFor(`the toggle to make the bars ${want}`, `(() => { const b = ${P('bars()')}; return b.mode === ${J(want)} && b.toggle && b.toggle.label === ${J(want === 'hidden' ? 'Show section bars' : 'Hide section bars')} })()`, 3000)
+          seen.push(`${J(t.label)} -> ${want}`)
+        }
+        notes.push(`clicks: ${seen.join(', ')}`)
+        const saved = await page.evaluate(`Object.keys(localStorage).filter(k => k.startsWith('hermes.plugin.image-gen.')).map(k => k + '=' + localStorage.getItem(k).slice(0, 80)).join('; ')`)
+        notes.push(`plugin storage: ${saved}`)
+        const ws = await page.evaluate(`(() => { const r = document.querySelector('[data-harness-workspace]').getBoundingClientRect(); return { right: Math.round(r.right), bottom: Math.round(r.bottom) } })()`)
+        const t1 = (await barsOf(page)).toggle.rect
+        await page.evaluate(P('scrollEnd()'))
+        await page.frames()
+        const b = await barsOf(page)
+        const t2 = b.toggle.rect
+        const overlaps = b.sections.filter(s => !(s.rect.x + s.rect.w <= t2.x || t2.x + t2.w <= s.rect.x || s.rect.y + s.rect.h <= t2.y || t2.y + t2.h <= s.rect.y))
+        notes.push(`toggle ${t2.w}x${t2.h}, ${ws.right - (t2.x + t2.w)}px from the tab's right and ${ws.bottom - (t2.y + t2.h)}px from its bottom; scrolled to the end it moved ${Math.abs(t2.y - t1.y)}px and covers ${overlaps.map(s => s.key).join(', ') || 'no section'}`)
+        if (t1.x !== t2.x || t1.y !== t2.y) throw new Error('the toggle moved with the scroll')
+        if (ws.right - (t2.x + t2.w) > 32 || ws.bottom - (t2.y + t2.h) > 32) throw new Error('the toggle is not in the bottom-right corner of the tab')
+        if (overlaps.length) throw new Error(`scrolled to the end, the toggle covers ${overlaps.map(s => s.key).join(', ')}`)
+      }
+    },
+    {
+      name: 'settings-page',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const gear = await page.evaluate(`(() => { const r = document.querySelector('[data-harness-settings]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+        await page.click(gear)
+        const row = await page.waitFor(
+          'the Image Gen entry under Settings → Plugins',
+          `(() => { const b = [...document.querySelectorAll('[data-harness-settings-area] [data-testid^="plugin-settings-row-desktop:"]')].find(x => /Image Gen/.test(x.textContent)); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, icon: b.querySelector('[data-codicon]')?.getAttribute('data-codicon') } })()`,
+          3000
+        )
+        await page.click(row)
+        const sw = await page.waitFor('the Hide section bars switch, off', `(() => { const s = ${P('settingsSwitch()')}; return s && s.checked === 'false' && s })()`, 3000)
+        notes.push(`entry icon ${J(row.icon)}; switch ${J(sw.label)} off; tab bars ${J((await barsOf(page)).mode)}`)
+        await page.click(sw)
+        await page.waitFor('the switch on and the open tab hiding its bars', `${P('settingsSwitch()')}?.checked === 'true' && ${P('bars()')}.mode === 'hidden'`, 3000)
+        notes.push('switch turned on: the open tab hid its bars')
+        await clickToggle(page)
+        await page.waitFor('the tab toggle to turn the switch off', `${P('settingsSwitch()')}?.checked === 'false' && ${P('bars()')}.mode === 'shown'`, 3000)
+        notes.push('tab toggle clicked: the switch turned off and the bars came back')
+        await page.click(await page.evaluate(P('settingsSwitch()')))
+        await page.waitFor('the switch on again and the bars hidden', `${P('settingsSwitch()')}?.checked === 'true' && ${P('bars()')}.mode === 'hidden'`, 3000)
+        await offView(page)
+        await page.waitFor('every bar to leave the layout', `${P('bars()')}.sections.every(s => s.collapsed || !s.headVisible)`, 3000)
+        notes.push('switch on again: bars hidden')
+      }
+    },
+    // The user's arrangement is saved and restored: one session changes the order, collapses one
+    // section, resizes another and hides the bars; the next two scenarios check all four come back
+    // after a reload with the same storage and after quitting and restarting Chromium.
+    {
+      name: 'persist-session',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const before = await order(page)
+        const from = await page.evaluate(P(`point('drag', ${J(before[0])})`))
+        const target = await page.evaluate(P(`point('section', ${J(before[2])})`))
+        await page.drag(from, { x: Math.round(target.rect.x + target.rect.w * 0.75), y: Math.round(target.rect.y + Math.min(target.rect.h * 0.75, target.rect.h - 8)) })
+        await page.waitFor('the section order to change', `${J(before)}.join() !== ${P('sections()')}.list.map(s => s.key).join()`, 3000)
+        await page.click(await page.evaluate(P(`point('collapse', 'quota')`)))
+        await page.waitFor('the quota section to collapse', `${headOf('quota')}?.collapsed === true`, 3000)
+        const r0 = (await barsOf(page)).sections.find(s => s.key === 'api').rect
+        const grip = await page.evaluate(P(`point('resize', 'api')`))
+        await page.drag(grip, { x: grip.x - 120, y: grip.y + 110 }, 20)
+        await page.waitFor('the api section to change size', `(() => { const r = ${headOf('api')}.rect; return Math.abs(r.h - ${r0.h}) > 40 || Math.abs(r.w - ${r0.w}) > 40 })()`, 3000)
+        let toggled = true
+        try {
+          await hideBars(page)
+        } catch (e) {
+          toggled = false
+          notes.push(`could not hide the bars: ${e.message}`)
+        }
+        await offView(page)
+        await page.frames()
+        const now = await arrangement(page, 'api')
+        // What the user set: the bars hidden, whatever the view managed.
+        ctx.persisted = { ...now, bars: 'hidden' }
+        notes.push(`saved arrangement: order ${now.order}; collapsed ${now.collapsed}; api ${r0.w}x${r0.h} -> ${now.size}; bars ${J(now.bars)}`)
+        const saved = await page.evaluate(`Object.keys(localStorage).filter(k => k.startsWith('hermes.plugin.image-gen.')).join(', ')`)
+        notes.push(`plugin storage keys: ${saved}`)
+        if (!toggled) throw new Error('Hide section bars could not be turned on')
+      }
+    },
+    {
+      name: 'persist-after-reload',
+      needs: 'persist-session',
+      async run(page, notes) {
+        if (!ctx.persisted) throw new Error('the persist-session scenario did not finish')
+        await load(page, url, { fresh: false })
+        await openView(page, notes)
+        await viewReady(page)
+        await page.frames()
+        compareArrangement(ctx.persisted, await arrangement(page, 'api'), notes, 'after a page reload')
+      }
+    },
+    {
+      name: 'persist-after-restart',
+      needs: 'persist-session',
+      async run(page, notes) {
+        if (!ctx.persisted) throw new Error('the persist-session scenario did not finish')
+        const r = await ctx.restart()
+        notes.push(`quit Chromium with Browser.close: exit ${J(r.code)}, processes left on the profile ${r.left.length}; started again on the same profile folder`)
+        if (r.left.length) throw new Error(`Chromium processes still running after the quit: ${r.left.join(' ')}`)
+        page = r.page
+        await load(page, url, { fresh: false })
+        await openView(page, notes)
+        await viewReady(page)
+        await page.frames()
+        compareArrangement(ctx.persisted, await arrangement(page, 'api'), notes, 'after a restart')
+      }
     }
   ]
 }
@@ -662,6 +971,15 @@ async function main() {
   report.browserVersion = version.product
   const ctx = { url: pageUrl, inputFiles }
   let page = await openPage(cdp)
+  // Quit Chromium completely and start it again on the same profile folder (a user's restart).
+  let browserNow = cdp
+  ctx.restart = async () => {
+    const dir = userDataDir
+    const r = await browserNow.quit()
+    browserNow = startBrowser(dir)
+    page = await openPage(browserNow)
+    return { ...r, page }
+  }
   const all = scenarios(ctx)
   const wanted = new Set(opt.only || all.map(s => s.name))
   for (let changed = true; changed; ) {
@@ -676,17 +994,20 @@ async function main() {
     const notes = []
     const entry = { name: sc.name, file, status: 'ok', notes }
     const errBefore = await page.evaluate('window.__harness ? window.__harness.errors.length : 0').catch(() => 0)
+    const pageBefore = page
     let clip
+    let hold
     try {
       const r = await sc.run(page, notes)
       clip = r?.clip
+      hold = r?.hold
     } catch (e) {
       entry.status = 'failed'
       entry.error = e.message
     }
     try {
       const H = await page.evaluate('({ errors: window.__harness.errors, stubs: [...new Set(window.__harness.stubs)], notReal: [...new Set(window.__harness.notReal)] })')
-      const newErrors = H.errors.slice(errBefore)
+      const newErrors = H.errors.slice(page === pageBefore ? errBefore : 0)
       if (newErrors.length) {
         entry.status = 'failed'
         entry.error = `${entry.error ? `${entry.error}; ` : ''}page error: ${newErrors[0].split('\n')[0]}`
@@ -695,7 +1016,7 @@ async function main() {
       if (H.notReal.length) notes.push(`host members read that the real SDK lacks: ${H.notReal.join(', ')}`)
       const sc2 = await page.evaluate(P('scroller()')).catch(() => null)
       if (sc2) notes.push(`the view scrolls: ${sc2.clientHeight}px box, ${sc2.scrollHeight}px content, at ${sc2.scrollTop}px`)
-      await page.screenshot(path.join(runDir, file), clip)
+      await page.screenshot(path.join(runDir, file), clip, hold)
     } catch (e) {
       entry.status = 'failed'
       entry.error = `${entry.error ? `${entry.error}; ` : ''}screenshot: ${e.message}`

@@ -250,17 +250,31 @@ export function SegmentedControl({ className, disabled = false, onChange, option
   })
 }
 
-export function Switch({ checked, defaultChecked, onCheckedChange, disabled, className, ...props }) {
+// Same markup and classes as components/ui/switch.tsx (default size) over Radix's Switch.Root,
+// which renders a button with role="switch", aria-checked, data-state and value="on".
+const SWITCH_ROOT =
+  'peer inline-flex shrink-0 items-center rounded-full border border-[color-mix(in_srgb,var(--dt-foreground)_18%,transparent)] bg-[color-mix(in_srgb,var(--dt-background)_58%,var(--dt-input))] shadow-[inset_0_0_0_0.0625rem_color-mix(in_srgb,var(--dt-foreground)_8%,transparent)] transition-colors focus-visible:outline-hidden focus-visible:border-ring focus-visible:ring-[0.1875rem] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:border-transparent data-[state=checked]:bg-primary disabled:data-[state=checked]:bg-(--ui-text-tertiary)'
+const SWITCH_THUMB =
+  'pointer-events-none block rounded-full bg-foreground shadow-[0_0.0625rem_0.1875rem_color-mix(in_srgb,var(--dt-background)_50%,transparent)] ring-0 transition-transform data-[state=unchecked]:translate-x-0 data-[state=checked]:bg-background'
+const SWITCH_SIZES = { default: ['h-5 w-9', 'size-4 data-[state=checked]:translate-x-4'], xs: ['h-4 w-7', 'size-3 data-[state=checked]:translate-x-3.5'] }
+
+export function Switch({ checked, defaultChecked, onCheckedChange, disabled, className, size = 'default', ...props }) {
   const [on, set] = useControllable(checked, defaultChecked ?? false, onCheckedChange)
+  const state = on ? 'checked' : 'unchecked'
+  const [rootSize, thumbSize] = SWITCH_SIZES[size] || SWITCH_SIZES.default
   return jsx('button', {
     type: 'button',
     role: 'switch',
     'aria-checked': Boolean(on),
+    'data-state': state,
+    'data-disabled': disabled ? '' : undefined,
+    value: 'on',
     disabled,
     onClick: () => set(!on),
-    className: cn('inline-flex h-4 w-7 items-center rounded-full p-0.5', on ? 'bg-primary' : 'bg-(--ui-bg-secondary)', className),
+    className: cn(SWITCH_ROOT, rootSize, className),
+    'data-slot': 'switch',
     ...props,
-    children: jsx('span', { className: cn('size-3 rounded-full bg-background transition-transform', on && 'translate-x-3') })
+    children: jsx('span', { 'data-state': state, className: cn(SWITCH_THUMB, thumbSize), 'data-slot': 'switch-thumb' })
   })
 }
 
@@ -571,13 +585,80 @@ export const ErrorState = ({ title, description, icon, children, className }) =>
 export const PixelIcon = ({ name, className }) => jsx('span', { 'data-pixel-icon': name, className: cn('inline-block size-[1em]', className) })
 export const Streamdown = ({ children, className }) => jsx('div', { className: cn('whitespace-pre-wrap', className), children })
 export const MessageTextContent = ({ text, children, className }) => jsx('div', { className: cn('whitespace-pre-wrap', className), children: text ?? children })
-export const ListRow = ({ title, description, action, className }) =>
-  jsxs('div', {
-    className: cn('flex items-center justify-between gap-3 py-2', className),
-    children: [jsxs('div', { children: [jsx('div', { className: 'text-xs font-medium', children: title }, 't'), jsx('div', { className: 'text-[0.6875rem] text-muted-foreground', children: description }, 'd')] }, 'l'), action]
+// Same markup and classes as ListRow and ToggleRow in app/settings/primitives.tsx.
+const LIST_ROW_COLUMNS = '@2xl:grid-cols-[minmax(0,1fr)_minmax(15rem,22rem)]'
+export function ListRow({ title, description, hint, action, below, 'data-tour': dataTour, id, wide = false, className }) {
+  return jsx('div', {
+    className: cn('@container', className),
+    'data-setting': '',
+    'data-slot': 'settings-row',
+    'data-tour': dataTour,
+    'data-wide': wide || undefined,
+    id,
+    children: jsxs('div', {
+      className: cn('grid gap-3 py-3', !wide && [LIST_ROW_COLUMNS, '@2xl:items-center']),
+      children: [
+        jsxs(
+          'div',
+          {
+            className: 'min-w-0',
+            children: [
+              jsxs(
+                'div',
+                {
+                  className: 'flex items-center justify-between gap-3 text-[length:var(--conversation-text-font-size)] font-medium text-foreground',
+                  children: [
+                    jsx('span', { className: 'min-w-0', children: title }, 't'),
+                    wide && action ? jsx('div', { className: 'flex shrink-0 items-center gap-2', children: action }, 'a') : null
+                  ]
+                },
+                'h'
+              ),
+              description
+                ? jsx(
+                    'div',
+                    {
+                      className:
+                        'mt-1 text-[length:var(--conversation-caption-font-size)] leading-(--conversation-caption-line-height) text-(--ui-text-tertiary)',
+                      children: description
+                    },
+                    'd'
+                  )
+                : null,
+              hint ? jsx('div', { className: 'mt-1 block font-mono text-xs text-muted-foreground', children: hint }, 'n') : null,
+              below ?? null
+            ]
+          },
+          'l'
+        ),
+        !wide && action
+          ? jsx('div', { className: 'flex min-w-0 flex-wrap items-center gap-2 @2xl:justify-self-end @2xl:justify-end', children: action }, 'r')
+          : null
+      ]
+    })
   })
-export const ToggleRow = ({ title, description, checked, onCheckedChange }) =>
-  jsx(ListRow, { title, description, action: jsx(Switch, { checked, onCheckedChange }) })
+}
+export function ToggleRow({ checked, below, 'data-tour': dataTour, description, disabled, hint, id, info, label, onChange, wide }) {
+  return jsx(ListRow, {
+    action: jsx(Switch, { 'aria-label': label, checked, disabled, onCheckedChange: on => onChange?.(on) }),
+    below,
+    'data-tour': dataTour,
+    description,
+    hint,
+    id,
+    title: info ? jsxs('span', { className: 'inline-flex items-center gap-1.5', children: [label, info] }) : label,
+    wide
+  })
+}
+// Same markup and classes as SettingsContent in app/settings/primitives.tsx, with PAGE_INSET_X from
+// app/layout-constants.ts: the box Settings → Plugins renders a plugin's page in.
+export function SettingsContent({ children, bare = false }) {
+  return jsx('section', {
+    className: 'flex min-h-0 flex-1 flex-col overflow-hidden',
+    'data-slot': bare ? undefined : 'settings-content',
+    children: jsx('div', { className: cn('min-h-0 flex-1 overflow-y-auto', bare ? 'px-5 pb-6' : cn('pb-20', 'px-[clamp(1.25rem,4vw,4rem)]')), children })
+  })
+}
 
 let clipboardSink = null
 export function setClipboardSink(fn) {

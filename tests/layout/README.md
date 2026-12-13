@@ -45,6 +45,16 @@ Scenarios, in order:
 | 10-quota-ring | the quota ring with a percentage (cropped, 2x) |
 | 11-history-detail | a history item clicked; the detail view with the full image, headers and JSON reply |
 | 12-fallback-page | without `host.openWorkspace`, the title-bar button opens the `/image-gen` page |
+| 13-bars-with-names | the default layout: every section bar shows its icon and name; the tab toggle offers "Hide section bars" |
+| 14-bars-hidden | the tab toggle clicked; no bar takes space and each section's content starts at its top |
+| 15-hover-cluster | bars hidden, pointer over Latest output; its corner cluster visible (icon, download, collapse arrow, drag handle), cropped at 2x |
+| 16-collapsed-bars-hidden | bars hidden; Prompt, Image quota and History collapsed from their clusters, History reopened from its strip's icon |
+| 17-dragged-bars-hidden | bars hidden; the first section dragged by its cluster's handle onto the third with the pointer |
+| 18-tab-toggle | the toggle clicked three times (hidden, shown, hidden); scrolled to the end it stays in the tab's corner and covers no section |
+| 19-settings-page | Settings → Plugins → Image Gen beside the open tab; the switch and the tab toggle change each other and the tab at once |
+| 20-persist-session | one session reorders, collapses Image quota, resizes API output and hides the bars |
+| 21-persist-after-reload | the page reloaded with the same storage; all four came back |
+| 22-persist-after-restart | Chromium quit with Browser.close and started again on the same profile folder; all four came back |
 
 Exit code 0 when every scenario reached its state, 1 when one did not, 2 for a harness failure.
 A scenario reaching its state does not mean the layout is right: look at every screenshot.
