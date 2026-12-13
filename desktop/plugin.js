@@ -13,10 +13,12 @@
 // Nothing touches the DOM, storage or the network at module load. register() reads ctx.storage, adds
 // the stylesheet and wires the contributions; the components do the rest.
 //
-// ctx.storage keys: `layout` (section order, collapsed flags and sizes), `prefs` (`hideBars`, the
-// Hide section bars setting), `pendingRun` (the run that is waiting, so a reloaded plugin resumes
-// polling it) and `form` (the prompt and the shape, quality and background pickers). The input
-// images are kept in the browser's IndexedDB, in a database named hermes.plugin.image-gen.
+// ctx.storage keys: `layout` (version 2: section order, collapsed flags, sizes, which sections are
+// docked in the page's left or right sidebar, and each sidebar's width and collapsed state),
+// `prefs` (`hideBars`, the Hide section bars setting), `pendingRun` (the run that is waiting, with
+// its start on the page's clock, so a reloaded plugin resumes polling it and its timer) and `form`
+// (the prompt and the shape, quality and background pickers). The input images are kept in the
+// browser's IndexedDB, in a database named hermes.plugin.image-gen.
 
 import {
   Button,
@@ -80,6 +82,19 @@ const INPUT_TYPES = ['image/png', 'image/jpeg', 'image/gif', 'image/webp']
 const MIN_W = 200
 const MIN_H = 60
 const MAX_SIZE = 4000
+
+// Sidebars inside the page. A docked section sits in the left or right sidebar; the rest share the
+// middle. A collapsed sidebar is a rail of icons.
+const LAYOUT_VERSION = 2
+const SIDES = ['left', 'right']
+const SIDEBAR_W = 280 // a sidebar's width until its sections are resized
+const RAIL_W = 40 // a collapsed sidebar
+const MIDDLE_MIN = 200 // below this much room for the middle, open sidebars draw as rails
+// Dragging: a pointer this close to the page's left or right edge, or past it, docks there.
+const EDGE_PX = 32
+// Dragging near the top or bottom of an area scrolls it, faster closer to the edge.
+const SCROLL_ZONE = 48
+const SCROLL_MAX = 18 // px per frame at the edge, about 1000 px a second
 
 // Section order is the default arrangement. `basis` is the default width the wrapping grid starts
 // from; `height` is the default body height (null: as tall as the content).
@@ -421,7 +436,14 @@ function timer(fn, ms) {
 // --- layout -------------------------------------------------------------------------------------------
 
 function defaultLayout() {
-  return { order: [...SECTION_IDS], collapsed: {}, sizes: {} }
+  return {
+    version: LAYOUT_VERSION,
+    order: [...SECTION_IDS],
+    collapsed: {},
+    sizes: {},
+    dock: {},
+    sidebars: { left: { collapsed: false, width: SIDEBAR_W }, right: { collapsed: false, width: SIDEBAR_W } }
+  }
 }
 
 function normalizeLayout(raw) {
@@ -471,8 +493,33 @@ function normalizeLayout(raw) {
     }
   }
 
+  // A value saved before sidebars has no dock: every section stays in the middle.
+  if (raw.dock && typeof raw.dock === 'object') {
+    for (const id of SECTION_IDS) {
+      if (SIDES.includes(raw.dock[id])) {
+        out.dock[id] = raw.dock[id]
+      }
+    }
+  }
+
+  if (raw.sidebars && typeof raw.sidebars === 'object') {
+    for (const side of SIDES) {
+      const bar = raw.sidebars[side]
+
+      if (bar && typeof bar === 'object') {
+        const w = finiteOrNull(bar.width)
+
+        out.sidebars[side] = { collapsed: bar.collapsed === true, width: w !== null && w >= MIN_W && w <= MAX_SIZE ? Math.round(w) : SIDEBAR_W }
+      }
+    }
+  }
+
   return out
 }
+
+// The section ids in one area ('main', 'left' or 'right'), in layout order.
+const areaIds = (layout, area) => layout.order.filter(id => (layout.dock[id] ?? 'main') === area)
+const areaOfId = (layout, id) => layout.dock[id] ?? 'main'
 
 function updateLayout(change) {
   const next = normalizeLayout(change(S.layout.get()))
@@ -494,37 +541,45 @@ function toggleSection(id) {
   updateLayout(layout => ({ ...layout, collapsed: { ...layout.collapsed, [id]: !layout.collapsed[id] } }))
 }
 
-function moveSection(id, targetId, where) {
-  if (id === targetId) {
-    return
-  }
-
+// Drop a dragged section into an area at `index` among that area's other sections. The middle
+// clears its dock; a sidebar sets it.
+function dropSection(id, area, index) {
   updateLayout(layout => {
     const order = layout.order.filter(x => x !== id)
-    const at = order.indexOf(targetId)
+    const inArea = order.filter(x => areaOfId(layout, x) === area)
+    const at =
+      index < inArea.length ? order.indexOf(inArea[index]) : inArea.length > 0 ? order.indexOf(inArea[inArea.length - 1]) + 1 : order.length
+    const dock = { ...layout.dock }
 
-    if (at < 0) {
-      return layout
+    order.splice(at, 0, id)
+
+    if (area === 'main') {
+      delete dock[id]
+    } else {
+      dock[id] = area
     }
 
-    order.splice(where === 'after' ? at + 1 : at, 0, id)
-
-    return { ...layout, order }
+    return { ...layout, order, dock }
   })
 }
 
+// The grip's arrow keys: one place within the section's own area.
 function nudgeSection(id, delta) {
   updateLayout(layout => {
-    const order = [...layout.order]
-    const from = order.indexOf(id)
-    const to = Math.max(0, Math.min(order.length - 1, from + delta))
+    const ids = areaIds(layout, areaOfId(layout, id))
+    const from = ids.indexOf(id)
+    const to = Math.max(0, Math.min(ids.length - 1, from + delta))
 
     if (from < 0 || from === to) {
       return layout
     }
 
-    order.splice(from, 1)
-    order.splice(to, 0, id)
+    const order = [...layout.order]
+    const a = order.indexOf(id)
+    const b = order.indexOf(ids[to])
+
+    order[a] = ids[to]
+    order[b] = id
 
     return { ...layout, order }
   })
@@ -542,6 +597,20 @@ function setSectionSize(id, size) {
 
     return { ...layout, sizes }
   })
+}
+
+// A docked section's corner: its width is the sidebar's, its height its own. Its middle width stays
+// saved for when it comes back to the middle.
+function setDockedSize(id, side, w, h) {
+  updateLayout(layout => ({
+    ...layout,
+    sizes: { ...layout.sizes, [id]: { ...(layout.sizes[id]?.w ? { w: layout.sizes[id].w } : {}), h } },
+    sidebars: { ...layout.sidebars, [side]: { ...layout.sidebars[side], width: w } }
+  }))
+}
+
+function setSidebarCollapsed(side, collapsed) {
+  updateLayout(layout => ({ ...layout, sidebars: { ...layout.sidebars, [side]: { ...layout.sidebars[side], collapsed } } }))
 }
 
 // --- API output log -----------------------------------------------------------------------------------
@@ -720,7 +789,9 @@ function savePending(run) {
     startedAt: run.startedAt,
     endpoint: run.endpoint,
     requestBody: run.requestBody,
-    inputCount: run.inputCount
+    inputCount: run.inputCount,
+    // The start on the page's clock: the timer and the waiting count read it after a reload too.
+    sentAt: run.sentAt
   })
 }
 
@@ -747,7 +818,10 @@ async function generate() {
     images: inputs.map(item => ({ name: item.name, data_url: item.dataUrl }))
   }
 
-  S.run.set({ phase: 'posting' })
+  // The run's one start time, on the page's clock, taken as Generate is pressed.
+  const sentAt = Date.now()
+
+  S.run.set({ phase: 'posting', sentAt })
 
   let reply
 
@@ -776,12 +850,14 @@ async function generate() {
     startedAt: parseTime(reply.started_at) ?? Date.now(),
     endpoint: reply.endpoint,
     requestBody: reply.request_body,
-    inputCount: inputs.length
+    inputCount: inputs.length,
+    sentAt
   })
 }
 
 function startRun(info, resumed = false) {
-  const run = { phase: 'running', ...info, sentAt: resumed ? info.startedAt : Date.now() }
+  // A resumed run saved by an older build has no page-clock start: the backend's start stands in.
+  const run = { phase: 'running', ...info, sentAt: info.sentAt ?? (resumed ? info.startedAt : Date.now()) }
   const body = info.requestBody && typeof info.requestBody === 'object' ? info.requestBody : {}
   const t = clock(info.startedAt)
 
@@ -1546,10 +1622,39 @@ function OutputActions() {
   })
 }
 
+// The elapsed time of the run that is going: whole seconds under a minute, then minutes and seconds.
+function elapsedText(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000))
+
+  return s < 60 ? `${s} s` : `${Math.floor(s / 60)} min ${pad(s % 60)} s`
+}
+
+// The label in the output section's top-left corner while a run is posting or running. It ticks by
+// itself, whatever else is open, from the run's start on the page's clock.
+function RunTimer({ since }) {
+  const [now, setNow] = useState(() => Date.now())
+
+  useEffect(() => {
+    setNow(Date.now())
+    const handle = setInterval(() => setNow(Date.now()), 250)
+
+    return () => clearInterval(handle)
+  }, [since])
+
+  if (!Number.isFinite(since)) {
+    return null
+  }
+
+  const text = elapsedText(now - since)
+
+  return jsx('div', { className: 'ig-run-timer', 'data-ig': 'run-timer', role: 'timer', 'aria-label': `Generating for ${text}`, children: text })
+}
+
 function OutputSection() {
   const latest = useStore(S.latest)
   const run = useStore(S.run)
   const busy = run.phase === 'posting' || run.phase === 'running'
+  const timer = busy ? jsx(RunTimer, { since: run.sentAt }, 'timer') : null
   const summary = [latest.pixelSize, latest.quality ? `quality ${latest.quality}` : null, bytesText(latest.bytes)].filter(Boolean).join(' · ')
 
   if (latest.failure && !busy) {
@@ -1570,15 +1675,22 @@ function OutputSection() {
   }
 
   if (!latest.dataUrl) {
-    return jsx('div', {
+    return jsxs('div', {
       className: 'ig-output',
       'data-ig': 'output',
-      children: jsxs('div', {
-        className: 'ig-empty',
-        children: busy
-          ? [jsx(GlyphSpinner, { ariaLabel: 'Generating' }, 's'), jsx('span', { children: 'Generating' }, 't')]
-          : [jsx(Icon, { name: 'file-media' }, 'i'), jsx('span', { children: latest.error ?? (latest.loadingId ? 'Loading the image' : 'No image yet') }, 't')]
-      })
+      children: [
+        timer,
+        jsxs(
+          'div',
+          {
+            className: 'ig-empty',
+            children: busy
+              ? [jsx(GlyphSpinner, { ariaLabel: 'Generating' }, 's'), jsx('span', { children: 'Generating' }, 't')]
+              : [jsx(Icon, { name: 'file-media' }, 'i'), jsx('span', { children: latest.error ?? (latest.loadingId ? 'Loading the image' : 'No image yet') }, 't')]
+          },
+          'empty'
+        )
+      ]
     })
   }
 
@@ -1586,6 +1698,7 @@ function OutputSection() {
     className: cx('ig-output', busy && 'is-busy'),
     'data-ig': 'output',
     children: [
+      timer,
       jsx(Tip, {
         label: summary ? `${summary} · click for details` : 'Click for details',
         children: jsx('img', {
@@ -1681,7 +1794,9 @@ function ApiSection() {
   })
 }
 
-function QuotaSection() {
+// GET /quota: the newest saved quota object plus observed_at, or {} before the first saved run.
+// `percent` is the share of the image limit left, null when unknown.
+function useQuotaInfo() {
   const quota = useStore(S.quota)
   const [now, setNow] = useState(() => Date.now())
 
@@ -1691,18 +1806,64 @@ function QuotaSection() {
     return () => clearInterval(handle)
   }, [])
 
-  // GET /quota: the newest saved quota object plus observed_at, or {} before the first saved run.
   const reply = quota.value && typeof quota.value === 'object' ? quota.value : {}
   const src = reply.quota && typeof reply.quota === 'object' ? reply.quota : reply
   const used = finiteOrNull(src.used_percent)
   const resetMs = parseTime(src.reset_at)
   const passed = resetMs !== null && now >= resetMs
   const percent = used === null ? null : passed ? 100 : Math.max(0, Math.min(100, 100 - used))
-  const size = 104
-  const stroke = 8
+
+  return { now, reply, src, used, resetMs, passed, percent }
+}
+
+// The ring's circles at any size: the large ring in the section, the small one in a title or rail.
+function RingSvg({ percent, size, stroke }) {
   const r = (size - stroke) / 2
   const circumference = 2 * Math.PI * r
   const offset = circumference * (1 - (percent ?? 0) / 100)
+
+  return jsxs('svg', {
+    width: size,
+    height: size,
+    viewBox: `0 0 ${size} ${size}`,
+    children: [
+      jsx('circle', { className: 'ig-ring-track', cx: size / 2, cy: size / 2, r, fill: 'none', strokeWidth: stroke }),
+      percent === null
+        ? null
+        : jsx('circle', {
+            className: 'ig-ring-value',
+            cx: size / 2,
+            cy: size / 2,
+            r,
+            fill: 'none',
+            strokeWidth: stroke,
+            strokeLinecap: 'round',
+            strokeDasharray: circumference,
+            strokeDashoffset: offset
+          })
+    ]
+  })
+}
+
+// The small ring and percentage: in the quota's title when it is docked or collapsed (beside the
+// name, `stacked` false), and in place of its icon in a collapsed rail (ring over the number).
+function QuotaMini({ stacked = false }) {
+  const { percent } = useQuotaInfo()
+  const text = percent === null ? '—' : `${Math.round(percent)}%`
+
+  return jsxs('span', {
+    className: cx('ig-mini', stacked && 'is-stacked'),
+    role: 'img',
+    'aria-label': percent === null ? 'Image quota unknown' : `${text} of the image limit left`,
+    'data-ig': 'quota-mini',
+    children: [jsx(RingSvg, { percent, size: stacked ? 20 : 16, stroke: stacked ? 3 : 2.5 }, 'r'), jsx('span', { className: 'ig-mini-text', children: text }, 't')]
+  })
+}
+
+function QuotaSection() {
+  const { now, reply, src, used, resetMs, passed, percent } = useQuotaInfo()
+  const size = 104
+  const stroke = 8
   const observed = parseTime(reply.observed_at)
   const tip =
     used === null
@@ -1730,27 +1891,7 @@ function QuotaSection() {
           'data-ig': 'quota-ring',
           'data-percent': percent === null ? '' : String(Math.round(percent)),
           children: [
-            jsxs('svg', {
-              width: size,
-              height: size,
-              viewBox: `0 0 ${size} ${size}`,
-              children: [
-                jsx('circle', { className: 'ig-ring-track', cx: size / 2, cy: size / 2, r, fill: 'none', strokeWidth: stroke }),
-                percent === null
-                  ? null
-                  : jsx('circle', {
-                      className: 'ig-ring-value',
-                      cx: size / 2,
-                      cy: size / 2,
-                      r,
-                      fill: 'none',
-                      strokeWidth: stroke,
-                      strokeLinecap: 'round',
-                      strokeDasharray: circumference,
-                      strokeDashoffset: offset
-                    })
-              ]
-            }),
+            jsx(RingSvg, { percent, size, stroke }),
             jsx('div', { className: 'ig-ring-text', children: percent === null ? '—' : `${Math.round(percent)}%` })
           ]
         })
@@ -2781,11 +2922,13 @@ function SectionGrip({ def }) {
 // The section's bar. Bars shown: caret and icon (the collapse button), the name, the section's
 // buttons and the drag handle. Bars hidden: a cluster in the top-right corner, shown while the
 // pointer is over the section, with the icon, the section's buttons, the collapse arrow and the drag
-// handle; a collapsed section keeps a thin strip whose icon opens it again.
-function SectionHead({ def, collapsed, hideBars, onHeaderPointerDown }) {
+// handle; a collapsed section keeps a thin strip whose open button, an expand arrow and the icon,
+// opens it again. The quota's title adds the small ring and percentage when docked or collapsed.
+function SectionHead({ def, collapsed, hideBars, docked, onHeaderPointerDown }) {
   const Actions = SECTION_ACTIONS[def.id]
   const actions = Actions && !collapsed ? jsx('div', { className: 'ig-head-actions', children: jsx(Actions, {}) }, 'a') : null
   const onPointerDown = event => onHeaderPointerDown(event, def.id)
+  const mini = def.id === 'quota' && (docked || collapsed) ? jsx(QuotaMini, {}, 'q') : null
 
   if (hideBars && collapsed) {
     return jsxs('header', {
@@ -2796,14 +2939,14 @@ function SectionHead({ def, collapsed, hideBars, onHeaderPointerDown }) {
           Tip,
           {
             label: `Open ${def.label}`,
-            children: jsx('button', {
+            children: jsxs('button', {
               type: 'button',
               className: 'ig-head-toggle',
               'aria-label': `Open ${def.label}`,
               'aria-expanded': false,
               'data-ig': 'collapse',
               onClick: () => toggleSection(def.id),
-              children: jsx(Icon, { name: def.icon })
+              children: [jsx(DisclosureCaret, { open: false }, 'c'), jsx(Icon, { name: def.icon }, 'i'), mini]
             })
           },
           't'
@@ -2877,6 +3020,7 @@ function SectionHead({ def, collapsed, hideBars, onHeaderPointerDown }) {
         't'
       ),
       jsx('span', { className: 'ig-head-name', 'data-ig': 'section-name', children: def.label }, 'n'),
+      mini,
       jsx('div', { className: 'ig-head-fill' }, 'f'),
       actions,
       jsx(SectionGrip, { def }, 'g')
@@ -2884,21 +3028,29 @@ function SectionHead({ def, collapsed, hideBars, onHeaderPointerDown }) {
   })
 }
 
-function Section({ def, collapsed, hideBars, size, drop, dragging, onHeaderPointerDown, onResizePointerDown }) {
+// The middle's flex basis for a section: its saved width, else its default.
+const middleFlex = (def, size) => (size?.w ? `0 1 ${size.w}px` : `1 1 ${def.basis}px`)
+
+// While dragged, a section leaves the layout and follows the pointer at a fixed position. It stays
+// the same element at the same place in the tree, so its content keeps its state; the view moves it
+// by writing left and top straight to its style while the pointer moves.
+const floatStyle = drag => ({ position: 'fixed', left: `${drag.left}px`, top: `${drag.top}px`, width: `${drag.w}px`, margin: 0 })
+
+function Section({ def, collapsed, hideBars, size, docked, drag, onHeaderPointerDown, onResizePointerDown }) {
   const Body = SECTION_BODIES[def.id]
   const height = size?.h ?? def.height
-  const style = { flex: size?.w ? `0 1 ${size.w}px` : `1 1 ${def.basis}px` }
+  const style = drag ? floatStyle(drag) : docked ? { flex: 'none' } : { flex: middleFlex(def, size) }
 
   return jsxs('section', {
-    className: cx('ig-section', collapsed && 'is-collapsed', dragging && 'is-dragging'),
+    className: cx('ig-section', collapsed && 'is-collapsed', drag && 'is-dragging'),
     'data-ig-section': def.id,
     'data-section': def.id,
     'data-collapsed': collapsed ? 'true' : 'false',
-    'data-drop': drop ?? undefined,
+    'data-docked': docked ?? undefined,
     'aria-label': def.label,
     style,
     children: [
-      jsx(SectionHead, { def, collapsed, hideBars, onHeaderPointerDown }, 'head'),
+      jsx(SectionHead, { def, collapsed, hideBars, docked, onHeaderPointerDown }, 'head'),
       collapsed
         ? null
         : jsx('div', {
@@ -2915,6 +3067,95 @@ function Section({ def, collapsed, hideBars, size, drop, dragging, onHeaderPoint
             onPointerDown: event => onResizePointerDown(event, def.id),
             onDoubleClick: () => setSectionSize(def.id, null)
           })
+    ]
+  })
+}
+
+// When the last drag ended: the click that follows a drag from a rail icon does not open the rail.
+const dragClock = { endedAt: 0 }
+
+// A section in a collapsed sidebar: its icon (the quota: the small ring and percentage), which
+// opens the sidebar on a click and drags the section out like a bar does.
+function RailItem({ def, collapsed, side, forced, drag, onHeaderPointerDown }) {
+  const open = () => {
+    if (!forced && Date.now() - dragClock.endedAt > 300) {
+      setSidebarCollapsed(side, false)
+    }
+  }
+  const label = forced ? `${def.label}. The page is too narrow to open the sidebar.` : `${def.label}: open the ${side} sidebar`
+
+  return jsx('section', {
+    className: cx('ig-section', 'ig-rail-item', drag && 'is-dragging'),
+    'data-ig-section': def.id,
+    'data-section': def.id,
+    'data-collapsed': collapsed ? 'true' : 'false',
+    'data-docked': side,
+    'aria-label': def.label,
+    style: drag ? floatStyle(drag) : undefined,
+    children: jsx('header', {
+      className: 'ig-rail-head',
+      onPointerDown: event => onHeaderPointerDown(event, def.id),
+      children: jsx(Tip, {
+        label,
+        children: jsx('span', {
+          className: 'ig-rail-open',
+          role: 'button',
+          tabIndex: 0,
+          'aria-label': label,
+          'data-ig': 'rail-open',
+          onClick: open,
+          onKeyDown: event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              open()
+            } else if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+              event.preventDefault()
+              nudgeSection(def.id, event.key === 'ArrowUp' ? -1 : 1)
+            }
+          },
+          children: def.id === 'quota' ? jsx(QuotaMini, { stacked: true }) : jsx(Icon, { name: def.icon })
+        })
+      })
+    })
+  })
+}
+
+// A sidebar inside the page: a caret that collapses it to a rail (or opens the rail), then its
+// sections stacked top to bottom in their own scroll box.
+function Sidebar({ side, rail, forced, width, children }) {
+  // The caret points the way the sidebar will go: toward the page's edge to collapse, away to open.
+  const towardEdge = side === 'left' ? 'chevron-left' : 'chevron-right'
+  const awayFromEdge = side === 'left' ? 'chevron-right' : 'chevron-left'
+  const label = forced ? `The page is too narrow to open the ${side} sidebar` : rail ? `Open the ${side} sidebar` : `Collapse the ${side} sidebar`
+
+  return jsxs('aside', {
+    className: cx('ig-side', `ig-side-${side}`, rail && 'is-rail'),
+    'data-ig-area': side,
+    'data-rail': rail ? 'true' : 'false',
+    'aria-label': `${side === 'left' ? 'Left' : 'Right'} sidebar`,
+    style: { width: `${rail ? RAIL_W : width}px` },
+    children: [
+      jsx(
+        'div',
+        {
+          className: 'ig-side-head',
+          children: jsx(Tip, {
+            label,
+            children: jsx('button', {
+              type: 'button',
+              className: 'ig-side-toggle',
+              'aria-label': label,
+              'aria-expanded': !rail,
+              'data-ig': 'sidebar-toggle',
+              disabled: forced,
+              onClick: () => setSidebarCollapsed(side, !rail),
+              children: jsx(Icon, { name: rail ? awayFromEdge : towardEdge })
+            })
+          })
+        },
+        'head'
+      ),
+      jsx('div', { className: 'ig-side-stack', 'data-ig-scroll': side, children }, 'stack')
     ]
   })
 }
@@ -2972,12 +3213,46 @@ function SettingsPage() {
   })
 }
 
+// The view's width, read on mount and whenever it changes. 0 where nothing lays out (the load test):
+// then the sidebars are never squeezed.
+function useWidth(ref) {
+  const [width, setWidth] = useState(0)
+
+  useLayoutEffect(() => {
+    const el = ref.current
+
+    if (!el) {
+      return undefined
+    }
+
+    const read = () => setWidth(Math.round(el.getBoundingClientRect().width))
+
+    read()
+
+    if (typeof ResizeObserver !== 'function') {
+      return undefined
+    }
+
+    const observer = new ResizeObserver(read)
+
+    observer.observe(el)
+
+    return () => observer.disconnect()
+  }, [])
+
+  return width
+}
+
 function ImageGenView() {
   const layout = useStore(S.layout)
   const { hideBars } = useStore(S.prefs)
+  const tabRef = useRef(null)
   const grid = useRef(null)
-  const [drag, setDrag] = useState(null) // { id, over, drop }
-  const [live, setLive] = useState(null) // { id, w, h } while a resize is under way
+  const geo = useRef(null)
+  // While a section is dragged: { id, w, h, left, top, flex, target: { area, index, edge } }.
+  const [drag, setDrag] = useState(null)
+  const [live, setLive] = useState(null) // { id, side, w, h } while a resize is under way
+  const tabW = useWidth(tabRef)
 
   useEffect(() => {
     // The tab opened: load the quota ring and the history.
@@ -2985,66 +3260,247 @@ function ImageGenView() {
     void refreshHistory()
   }, [])
 
+  const ids = { main: areaIds(layout, 'main'), left: areaIds(layout, 'left'), right: areaIds(layout, 'right') }
+  const sideWidth = side => (live?.side === side ? live.w : layout.sidebars[side].width)
+  const openWidth = SIDES.reduce((sum, side) => sum + (ids[side].length > 0 && !layout.sidebars[side].collapsed ? sideWidth(side) : 0), 0)
+  // Narrower than the open sidebars plus room for the middle: they draw as rails, and the saved
+  // state stays as it is. An empty sidebar a drag is about to fill counts as open too.
+  const squeezed = side => {
+    const extra = ids[side].length === 0 && !layout.sidebars[side].collapsed ? sideWidth(side) : 0
+
+    return tabW > 0 && tabW < openWidth + extra + MIDDLE_MIN
+  }
+  const isRail = side => layout.sidebars[side].collapsed || squeezed(side)
+
+  geo.current = { isRail }
+
+  // Where a drop at (x, y) lands: { area, index among the area's other sections, edge }, or null to
+  // keep the last target (over the placeholder, a gap, or outside the page away from its edges).
+  const findTarget = (id, x, y) => {
+    const tab = tabRef.current?.getBoundingClientRect()
+    const now = S.layout.get()
+    const others = area => areaIds(now, area).filter(other => other !== id)
+
+    if (!tab) {
+      return null
+    }
+
+    // At the page's left or right edge, or past it: the sidebar there, at its end.
+    if (x <= tab.left + EDGE_PX) {
+      return { area: 'left', index: others('left').length, edge: true }
+    }
+
+    if (x >= tab.right - EDGE_PX) {
+      return { area: 'right', index: others('right').length, edge: true }
+    }
+
+    const hit = document.elementFromPoint(x, y)
+
+    if (!hit || !tabRef.current.contains(hit) || hit.closest('[data-ig="drop-placeholder"]')) {
+      return null
+    }
+
+    const areaEl = hit.closest('[data-ig-area]')
+    const area = areaEl?.getAttribute('data-ig-area')
+
+    if (!area) {
+      return null
+    }
+
+    // A rail takes the section at its end and stays collapsed.
+    if (area !== 'main' && geo.current.isRail(area)) {
+      return { area, index: others(area).length, edge: true }
+    }
+
+    const list = others(area)
+    const over = hit.closest('[data-ig-section]')
+    const at = over && areaEl.contains(over) ? list.indexOf(over.getAttribute('data-ig-section')) : -1
+
+    if (at >= 0) {
+      const r = over.getBoundingClientRect()
+      // Stacked sections (a sidebar, a full-width row) split top and bottom, others left and right.
+      const stacked = area !== 'main' || r.width >= (grid.current?.getBoundingClientRect().width ?? 0) * 0.75
+      const after = stacked ? y > r.top + r.height / 2 : x > r.left + r.width / 2
+
+      return { area, index: after ? at + 1 : at, edge: false }
+    }
+
+    // Below the area's last section: its end.
+    const last = list.length > 0 ? areaEl.querySelector(`[data-ig-section="${list[list.length - 1]}"]`) : null
+
+    return !last || y > last.getBoundingClientRect().bottom ? { area, index: list.length, edge: false } : null
+  }
+
+  // A drag from a section's bar (or cluster, strip or rail icon). After 5 px the section lifts out
+  // and follows the pointer, a placeholder takes its landing place and the rest reflow around it;
+  // release drops it there, Escape or a cancelled pointer puts it back.
   const onHeaderPointerDown = (event, id) => {
     if (event.button !== 0 || event.target.closest?.('button, a, input, textarea, select, [data-ig-nodrag]')) {
       return
     }
 
+    const head = event.currentTarget
+    const sectionEl = head.closest('[data-ig-section]')
+    const pointerId = event.pointerId
     const startX = event.clientX
     const startY = event.clientY
     let active = false
     let target = null
+    let pointer = { x: startX, y: startY }
+    let grab = { x: 0, y: 0 }
+    // The fixed box's offset from the window, measured once the section is fixed: an ancestor
+    // with a transform moves a fixed box's origin.
+    let shift = null
+    let frame = 0
+
+    const place = () => {
+      if (!shift && getComputedStyle(sectionEl).position === 'fixed') {
+        const r = sectionEl.getBoundingClientRect()
+
+        shift = { x: r.left - parseFloat(sectionEl.style.left || '0'), y: r.top - parseFloat(sectionEl.style.top || '0') }
+      }
+
+      sectionEl.style.left = `${pointer.x - grab.x - (shift?.x ?? 0)}px`
+      sectionEl.style.top = `${pointer.y - grab.y - (shift?.y ?? 0)}px`
+    }
+
+    const retarget = () => {
+      const next = findTarget(id, pointer.x, pointer.y)
+
+      if (next && !(target && next.area === target.area && next.index === target.index && next.edge === target.edge)) {
+        target = next
+        setDrag(prev => (prev && prev.id === id ? { ...prev, target: next } : prev))
+      }
+    }
+
+    // Near the top or bottom of the area under the pointer, scroll it, and retarget as the
+    // sections slide under the pointer.
+    const scrollTick = () => {
+      frame = requestAnimationFrame(scrollTick)
+
+      const boxes = [...(tabRef.current?.querySelectorAll('[data-ig-scroll]') ?? [])]
+      const box =
+        boxes.find(el => {
+          const r = el.getBoundingClientRect()
+
+          return pointer.x >= r.left && pointer.x < r.right
+        }) ?? boxes.find(el => el.getAttribute('data-ig-scroll') === 'main')
+
+      if (!box) {
+        return
+      }
+
+      const r = box.getBoundingClientRect()
+      const into =
+        pointer.y < r.top + SCROLL_ZONE
+          ? -(1 - Math.max(0, pointer.y - r.top) / SCROLL_ZONE)
+          : pointer.y > r.bottom - SCROLL_ZONE
+            ? 1 - Math.max(0, r.bottom - pointer.y) / SCROLL_ZONE
+            : 0
+
+      if (into === 0) {
+        return
+      }
+
+      const before = box.scrollTop
+
+      box.scrollTop += Math.round(into * SCROLL_MAX) || Math.sign(into)
+
+      if (box.scrollTop !== before) {
+        retarget()
+      }
+    }
+
+    const activate = () => {
+      const r = sectionEl?.getBoundingClientRect()
+
+      if (!r) {
+        return false
+      }
+
+      const now = S.layout.get()
+      const from = areaOfId(now, id)
+      const def = SECTION_BY_ID[id]
+      const fromRail = sectionEl.classList.contains('ig-rail-item')
+
+      active = true
+      grab = { x: startX - r.left, y: startY - r.top }
+      target = { area: from, index: areaIds(now, from).indexOf(id), edge: false }
+      setDrag({
+        id,
+        w: r.width,
+        // The placeholder's height: the section's own, or for a rail icon the size it opens to.
+        h: fromRail ? (now.sizes[id]?.h ?? def.height ?? 160) + 32 : r.height,
+        left: r.left,
+        top: r.top,
+        flex: middleFlex(def, now.sizes[id]),
+        target
+      })
+
+      try {
+        head.setPointerCapture?.(pointerId)
+      } catch {
+        // The pointer is gone already; the window listeners still end the drag.
+      }
+
+      frame = requestAnimationFrame(scrollTick)
+
+      return true
+    }
 
     const finish = commit => {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
       window.removeEventListener('pointercancel', cancel)
       window.removeEventListener('keydown', key)
+      cancelAnimationFrame(frame)
+
+      if (!active) {
+        return
+      }
+
+      try {
+        head.releasePointerCapture?.(pointerId)
+      } catch {
+        // Released already.
+      }
+
+      dragClock.endedAt = Date.now()
       setDrag(null)
 
-      if (commit && active && target) {
-        moveSection(id, target.over, target.where)
+      if (commit && target) {
+        dropSection(id, target.area, target.index)
       }
     }
 
     const move = e => {
-      if (!active) {
-        if (Math.hypot(e.clientX - startX, e.clientY - startY) < 5) {
-          return
-        }
-
-        active = true
+      if (pointerId !== undefined && e.pointerId !== undefined && e.pointerId !== pointerId) {
+        return
       }
 
-      e.preventDefault()
-      const el = document.elementFromPoint(e.clientX, e.clientY)?.closest?.('[data-ig-section]')
-      const over = el?.getAttribute('data-ig-section')
+      pointer = { x: e.clientX, y: e.clientY }
 
-      if (!el || !over || over === id || !grid.current?.contains(el)) {
-        target = null
-        setDrag({ id, over: null, drop: null })
+      if (!active) {
+        if (Math.hypot(pointer.x - startX, pointer.y - startY) < 5 || !activate()) {
+          return
+        }
+      } else if (e.pointerType === 'mouse' && e.buttons === 0) {
+        // The button came up outside the window.
+        finish(true)
 
         return
       }
 
-      const rect = el.getBoundingClientRect()
-      const fullRow = rect.width >= grid.current.getBoundingClientRect().width * 0.75
-      const where = fullRow
-        ? e.clientY < rect.top + rect.height / 2
-          ? 'before'
-          : 'after'
-        : e.clientX < rect.left + rect.width / 2
-          ? 'before'
-          : 'after'
-
-      target = { over, where }
-      setDrag({ id, over, drop: `${where}-${fullRow ? 'y' : 'x'}` })
+      e.preventDefault()
+      place()
+      retarget()
     }
 
     const up = () => finish(true)
     const cancel = () => finish(false)
     const key = e => {
       if (e.key === 'Escape') {
+        e.preventDefault()
         finish(false)
       }
     }
@@ -3070,17 +3526,27 @@ function ImageGenView() {
       return
     }
 
+    // A docked section's corner sets its sidebar's width (a right sidebar grows to the left) and
+    // its own height; in the middle it sets the section's width and height.
+    const now = S.layout.get()
+    const side = now.dock[id] ?? null
     const startX = event.clientX
     const startY = event.clientY
-    const startW = section.getBoundingClientRect().width
+    const startW = side ? now.sidebars[side].width : section.getBoundingClientRect().width
     const startH = body.getBoundingClientRect().height
-    const maxW = Math.max(MIN_W, grid.current?.getBoundingClientRect().width ?? startW)
+    const otherOpen = SIDES.filter(s => s !== side && areaIds(now, s).length > 0 && !now.sidebars[s].collapsed).reduce((sum, s) => sum + now.sidebars[s].width, 0)
+    const maxW = side
+      ? Math.max(MIN_W, Math.min(MAX_SIZE, (tabRef.current?.getBoundingClientRect().width ?? 0) - otherOpen - MIDDLE_MIN))
+      : Math.max(MIN_W, grid.current?.getBoundingClientRect().width ?? startW)
     let latest = null
 
     const move = e => {
+      const dx = (e.clientX - startX) * (side === 'right' ? -1 : 1)
+
       latest = {
         id,
-        w: Math.round(Math.max(MIN_W, Math.min(maxW, startW + e.clientX - startX))),
+        side,
+        w: Math.round(Math.max(MIN_W, Math.min(maxW, startW + dx))),
         h: Math.round(Math.max(MIN_H, Math.min(MAX_SIZE, startH + e.clientY - startY)))
       }
       setLive(latest)
@@ -3092,7 +3558,9 @@ function ImageGenView() {
       window.removeEventListener('pointercancel', up)
       setLive(null)
 
-      if (latest) {
+      if (latest && side) {
+        setDockedSize(id, side, latest.w, latest.h)
+      } else if (latest) {
         setSectionSize(id, { w: latest.w, h: latest.h })
       }
     }
@@ -3102,9 +3570,84 @@ function ImageGenView() {
     window.addEventListener('pointercancel', up)
   }
 
+  // The drop placeholder in the area the drag targets: the dragged section's size in the middle
+  // and in an open sidebar (the rest of its height at the page's edge), an icon's size on a rail.
+  const placeholder = area => {
+    if (!drag || drag.target.area !== area) {
+      return null
+    }
+
+    const rail = area !== 'main' && isRail(area)
+    const edge = !rail && area !== 'main' && drag.target.edge
+    const style = rail || edge ? undefined : area === 'main' ? { flex: drag.flex, height: `${drag.h}px` } : { height: `${drag.h}px` }
+
+    return jsx('div', { className: cx('ig-placeholder', rail && 'is-rail', edge && 'is-edge'), 'data-ig': 'drop-placeholder', 'aria-hidden': 'true', style }, 'placeholder')
+  }
+
+  // One area's sections in order, with the placeholder at the drag's index among the others. The
+  // dragged section stays at its own place in the tree, lifted out of the flow.
+  const areaNodes = area => {
+    const rail = area !== 'main' && isRail(area)
+    const ph = placeholder(area)
+    const out = []
+    let seen = 0
+    let placed = !ph
+
+    for (const id of ids[area]) {
+      if (id !== drag?.id) {
+        if (!placed && seen === drag.target.index) {
+          out.push(ph)
+          placed = true
+        }
+
+        seen++
+      }
+
+      const def = SECTION_BY_ID[id]
+      const collapsed = Boolean(layout.collapsed[id])
+      const sectionDrag = drag?.id === id ? drag : null
+
+      out.push(
+        rail
+          ? jsx(RailItem, { def, collapsed, side: area, forced: !layout.sidebars[area].collapsed, drag: sectionDrag, onHeaderPointerDown }, id)
+          : jsx(
+              Section,
+              {
+                def,
+                collapsed,
+                hideBars,
+                size: live?.id === id ? live : layout.sizes[id],
+                docked: area === 'main' ? null : area,
+                drag: sectionDrag,
+                onHeaderPointerDown,
+                onResizePointerDown
+              },
+              id
+            )
+      )
+    }
+
+    if (!placed) {
+      out.push(ph)
+    }
+
+    return out
+  }
+
+  // A sidebar shows while it holds a section, or while a drag targets it.
+  const sideNode = side =>
+    ids[side].length > 0 || drag?.target.area === side
+      ? jsx(
+          Sidebar,
+          { side, rail: isRail(side), forced: isRail(side) && !layout.sidebars[side].collapsed, width: sideWidth(side), children: areaNodes(side) },
+          side
+        )
+      : null
+
   return jsxs('div', {
     className: 'ig-tab',
     'data-ig': 'tab',
+    ref: tabRef,
     children: [
       jsxs(
         'div',
@@ -3113,27 +3656,19 @@ function ImageGenView() {
           'data-plugin': ID,
           'data-bars': hideBars ? 'hidden' : 'shown',
           children: [
-            jsx('div', {
-              className: 'ig-grid',
-              ref: grid,
-              children: layout.order.map(id =>
-                jsx(
-                  Section,
-                  {
-                    def: SECTION_BY_ID[id],
-                    collapsed: Boolean(layout.collapsed[id]),
-                    hideBars,
-                    size: live?.id === id ? live : layout.sizes[id],
-                    drop: drag?.over === id ? drag.drop : null,
-                    dragging: drag?.id === id,
-                    onHeaderPointerDown,
-                    onResizePointerDown
-                  },
-                  id
-                )
-              )
-            }),
-            jsx(DetailDialog, {})
+            sideNode('left'),
+            jsx(
+              'div',
+              {
+                className: 'ig-main',
+                'data-ig-area': 'main',
+                'data-ig-scroll': 'main',
+                children: jsx('div', { className: 'ig-grid', ref: grid, children: areaNodes('main') })
+              },
+              'main'
+            ),
+            sideNode('right'),
+            jsx(DetailDialog, {}, 'detail')
           ]
         },
         'root'
@@ -3153,7 +3688,8 @@ const renderView = () => jsx(ImageGenView, {})
 
 const CSS = `
 .ig-tab{position:relative;height:100%;min-height:0;display:flex;flex-direction:column}
-.ig-root{flex:1 1 0;min-height:0;overflow:auto;box-sizing:border-box;padding:12px 12px 52px;color:var(--ui-text-primary);font:inherit;font-size:13px}
+.ig-root{flex:1 1 0;min-height:0;display:flex;align-items:stretch;overflow:hidden;color:var(--ui-text-primary);font:inherit;font-size:13px}
+.ig-main{flex:1 1 0;min-width:0;min-height:0;overflow:auto;box-sizing:border-box;padding:12px 12px 52px}
 .ig-bars-toggle{position:absolute;right:14px;bottom:10px;z-index:6}
 .ig-bars-toggle-button{background:var(--dt-card);box-shadow:inset 0 0 0 1px var(--dt-border)}
 .ig-bars-toggle-button:hover{background:var(--dt-card);color:var(--ui-text-primary)}
@@ -3162,12 +3698,33 @@ const CSS = `
 .ig-root.is-dragging,.ig-root.is-dragging *{user-select:none}
 .ig-grid{display:flex;flex-wrap:wrap;align-items:flex-start;gap:12px}
 .ig-section{position:relative;box-sizing:border-box;min-width:${MIN_W}px;max-width:100%;display:flex;flex-direction:column;border:1px solid var(--ui-stroke-tertiary);border-radius:8px}
-.ig-section.is-dragging{opacity:.5}
-.ig-section[data-drop="before-x"]{box-shadow:-3px 0 0 0 var(--ui-accent)}
-.ig-section[data-drop="after-x"]{box-shadow:3px 0 0 0 var(--ui-accent)}
-.ig-section[data-drop="before-y"]{box-shadow:0 -3px 0 0 var(--ui-accent)}
-.ig-section[data-drop="after-y"]{box-shadow:0 3px 0 0 var(--ui-accent)}
-.ig-head{display:flex;align-items:center;gap:2px;min-height:30px;padding:0 4px 0 3px;border-bottom:1px solid var(--ui-stroke-tertiary);cursor:grab;user-select:none}
+.ig-section.is-dragging{z-index:40;pointer-events:none;background:var(--ui-bg-editor);box-shadow:var(--shadow-md),0 0 0 1px var(--ui-accent)}
+.ig-placeholder{box-sizing:border-box;min-width:${MIN_W}px;max-width:100%;border:1px dashed var(--ui-accent);border-radius:8px;background:var(--ui-row-hover-background)}
+.ig-side .ig-placeholder{min-width:0;flex:none}
+.ig-side .ig-placeholder.is-edge{flex:1 1 auto;min-height:60px}
+.ig-side .ig-placeholder.is-rail{width:32px;height:32px;border-radius:6px}
+.ig-side{flex:none;min-height:0;display:flex;flex-direction:column;box-sizing:border-box}
+.ig-side-left{border-right:1px solid var(--ui-stroke-tertiary)}
+.ig-side-right{border-left:1px solid var(--ui-stroke-tertiary)}
+.ig-side-head{flex:none;display:flex;align-items:center;height:30px;padding:0 6px}
+.ig-side-left .ig-side-head{justify-content:flex-end}
+.ig-side.is-rail .ig-side-head{justify-content:center;padding:0}
+.ig-side-toggle{display:inline-flex;align-items:center;justify-content:center;width:24px;height:24px;padding:0;border:0;border-radius:4px;background:transparent;color:var(--ui-text-tertiary);cursor:pointer}
+.ig-side-toggle:hover:not(:disabled){background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
+.ig-side-toggle:disabled{opacity:.5;cursor:default}
+.ig-side-toggle:focus-visible,.ig-rail-open:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.ig-side-stack{flex:1 1 0;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:12px;padding:0 8px 52px}
+.ig-side.is-rail .ig-side-stack{align-items:center;gap:4px;padding:0 0 52px}
+.ig-side .ig-section{min-width:0;flex:none}
+.ig-section.ig-rail-item{min-width:0;border:0;border-radius:6px}
+.ig-rail-head{display:flex;align-items:center;justify-content:center;cursor:grab;user-select:none;touch-action:none}
+.ig-rail-open{display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:32px;min-height:32px;box-sizing:border-box;padding:2px;border-radius:6px;color:var(--ui-text-secondary);cursor:pointer}
+.ig-rail-open:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
+.ig-mini{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--ui-text-secondary);white-space:nowrap}
+.ig-mini svg{display:block;flex:none;transform:rotate(-90deg)}
+.ig-mini.is-stacked{flex-direction:column;gap:1px;font-size:10px}
+.ig-run-timer{position:absolute;top:0;left:0;z-index:2;display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:var(--dt-card);box-shadow:inset 0 0 0 1px var(--dt-border);color:var(--ui-text-secondary);font-size:11.5px;font-weight:500;font-variant-numeric:tabular-nums}
+.ig-head{display:flex;align-items:center;gap:2px;min-height:30px;padding:0 4px 0 3px;border-bottom:1px solid var(--ui-stroke-tertiary);cursor:grab;user-select:none;touch-action:none}
 .ig-section.is-collapsed .ig-head{border-bottom:0}
 .ig-root.is-dragging .ig-head{cursor:grabbing}
 .ig-head-toggle{display:inline-flex;align-items:center;gap:4px;height:24px;padding:0 6px;border:0;border-radius:4px;background:transparent;color:var(--ui-text-secondary);font:inherit;cursor:pointer}
@@ -3181,7 +3738,7 @@ const CSS = `
 .ig-cluster-icon:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .ig-bars-hidden .ig-strip{min-height:24px;padding:0 3px}
 .ig-head-actions{display:inline-flex;align-items:center;gap:2px}
-.ig-grip{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:4px;color:var(--ui-text-quaternary);cursor:grab}
+.ig-grip{display:inline-flex;align-items:center;justify-content:center;width:22px;height:22px;border-radius:4px;color:var(--ui-text-quaternary);cursor:grab;touch-action:none}
 .ig-grip:hover{color:var(--ui-text-secondary);background:var(--ui-control-hover-background)}
 .ig-head-toggle:focus-visible,.ig-grip:focus-visible,.ig-warn:focus-visible,.ig-ring:focus-visible,.ig-block-icon:focus-visible,.ig-hist-row:focus-visible,.ig-tile-remove:focus-visible,.ig-suggest-text:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
 .ig-body{box-sizing:border-box;min-height:0;padding:10px;display:flex;flex-direction:column;gap:8px}
@@ -3345,7 +3902,8 @@ export default {
           startedAt: finiteOrNull(pending.startedAt) ?? Date.now(),
           endpoint: pending.endpoint,
           requestBody: pending.requestBody,
-          inputCount: finiteOrNull(pending.inputCount) ?? 0
+          inputCount: finiteOrNull(pending.inputCount) ?? 0,
+          sentAt: finiteOrNull(pending.sentAt)
         },
         true
       )

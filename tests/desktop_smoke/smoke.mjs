@@ -767,6 +767,135 @@ const failedLine = text => text.split('\n').filter(l => /\bfailed: /.test(l)).po
   v.unmount()
 }
 
+// C5. the run timer over the output section: shown while a run is going, counting from the moment
+//     Generate is pressed, saved in pendingRun on the page's clock, gone when the run ends
+const timerText = v => v.q('[data-section="output"] [data-ig="run-timer"]')?.textContent ?? null
+{
+  const backend = createFakeBackend({ mode: 'manual' })
+  const v = await mountView(backend)
+  await waitUntil('the prompt box', () => v.q('[data-ig="prompt"]'))
+  await v.type('A yellow pear on a blue plate')
+  v.q('[data-ig="generate"]')?.click()
+  const first = await waitUntil('the timer', () => timerText(v), 2000)
+  const ticked = await waitUntil('the timer to tick', () => timerText(v) === '1 s', 3000)
+  const pending = 'pendingRun' in v.ctx.store ? JSON.parse(v.ctx.store.pendingRun) : null
+  check('timer: a run shows an elapsed timer over the output section, in whole seconds', first === '0 s' && Boolean(ticked), `first ${JSON.stringify(first)}, then ${JSON.stringify(timerText(v))}`)
+  check(
+    'timer: pendingRun saves the start time on the page clock',
+    pending && Number.isFinite(pending.sentAt) && Date.now() - pending.sentAt >= 1000 && Date.now() - pending.sentAt < 5000,
+    pending ? `sentAt ${pending.sentAt}, ${Date.now() - pending.sentAt} ms ago, startedAt ${pending.startedAt}` : 'no pendingRun saved'
+  )
+  backend.release(null, 'done')
+  const gone = await waitUntil('the run to end and the timer to go', () => /done: /.test(v.apiText()) && timerText(v) === null, 3000)
+  check('timer: goes away when the run ends', Boolean(gone), `timer ${JSON.stringify(timerText(v))}`)
+  v.unmount()
+}
+{
+  // A resumed run with the page-clock start: the timer and the waiting count both read it.
+  const backend = createFakeBackend({ mode: 'manual', startRunning: true })
+  const id = backend.current().id
+  const now = Date.now()
+  const v = await mountView(backend, { pendingRun: { id, startedAt: now - 5000, sentAt: now - 65000, endpoint: 'images/generations', requestBody: { prompt: 'A canned run in flight' }, inputCount: 0 } })
+  const t = await waitUntil('the timer', () => timerText(v), 2000)
+  const waiting = /waiting (\d+) s/.exec(v.apiText())?.[1]
+  check('timer: a resumed run counts from the saved page-clock start', /^1 min 0[5-7] s$/.test(t ?? ''), `timer ${JSON.stringify(t)}`)
+  check('timer: the API output counts the same start', waiting && Number(waiting) >= 65 && Number(waiting) <= 67, `waiting ${waiting ?? 'missing'}`)
+  v.unmount()
+}
+{
+  // A pendingRun saved by the older build has no page-clock start: the backend's start is used.
+  const backend = createFakeBackend({ mode: 'manual', startRunning: true })
+  const id = backend.current().id
+  const v = await mountView(backend, { pendingRun: { id, startedAt: Date.now() - 30000, endpoint: 'images/generations', requestBody: { prompt: 'A canned run in flight' }, inputCount: 0 } })
+  const t = await waitUntil('the timer', () => timerText(v), 2000)
+  check('timer: an older pendingRun without the page-clock start counts from its startedAt', /^(30|31|32) s$/.test(t ?? ''), `timer ${JSON.stringify(t)}`)
+  v.unmount()
+}
+
+// C6. sidebars from storage: an older layout value loads every section in the middle and is saved
+//     back as version 2; a docked layout draws its sidebars and rails, with the small quota ring
+const areaIds = (v, area) => [...(v.q(`[data-ig-area="${area}"]`)?.querySelectorAll('[data-section]') ?? [])].map(el => el.getAttribute('data-section'))
+{
+  const backend = createFakeBackend({ mode: 'auto', autoMs: 80 })
+  const old = { order: ['history', 'quota', 'prompt', 'inputs', 'output', 'api'], collapsed: { quota: true }, sizes: { api: { w: 520, h: 210 } } }
+  const v = await mountView(backend, { layout: old })
+  await waitUntil('the sections', () => v.q('[data-section="api"]'))
+  const main = areaIds(v, 'main')
+  const api = v.q('[data-section="api"]')
+  check(
+    'sidebars: an older saved layout loads every section in the middle with its order, collapse and size',
+    main.join() === old.order.join() && v.q('[data-section="quota"]')?.getAttribute('data-collapsed') === 'true' && /520px/.test(api?.style.flex ?? '') && v.q('[data-ig-area="left"]') === null && v.q('[data-ig-area="right"]') === null,
+    `middle ${JSON.stringify(main)}, quota collapsed ${v.q('[data-section="quota"]')?.getAttribute('data-collapsed')}, api flex ${JSON.stringify(api?.style.flex)}`
+  )
+  v.q('[data-section="quota"] [data-ig="collapse"]')?.click()
+  await waitUntil('the quota to open', () => v.q('[data-section="quota"]')?.getAttribute('data-collapsed') === 'false')
+  const saved = 'layout' in v.ctx.store ? JSON.parse(v.ctx.store.layout) : {}
+  check(
+    'sidebars: the next change saves the layout as version 2 with dock and sidebars',
+    saved.version === 2 && saved.order?.join() === old.order.join() && saved.dock && Object.keys(saved.dock).length === 0 && saved.sidebars?.left?.collapsed === false && saved.sidebars?.right?.width >= 200 && saved.sizes?.api?.w === 520,
+    JSON.stringify(saved)
+  )
+  v.unmount()
+}
+{
+  const backend = createFakeBackend({ mode: 'auto', autoMs: 80 })
+  const layout = {
+    version: 2,
+    order: ['prompt', 'inputs', 'output', 'api', 'quota', 'history'],
+    collapsed: {},
+    sizes: {},
+    dock: { quota: 'left', history: 'right', bogus: 'left', api: 'top' },
+    sidebars: { left: { collapsed: true, width: 300 }, right: { collapsed: false, width: 320 } }
+  }
+  const v = await mountView(backend, { layout })
+  await waitUntil('the quota in the rail', () => /89%/.test(v.q('[data-ig-area="left"] [data-section="quota"]')?.textContent ?? ''))
+  const left = v.q('[data-ig-area="left"]')
+  const right = v.q('[data-ig-area="right"]')
+  const railQuota = v.q('[data-ig-area="left"] [data-section="quota"]')
+  check(
+    'sidebars: a docked layout draws a left rail and a right sidebar, the rest in the middle',
+    left?.getAttribute('data-rail') === 'true' && right?.getAttribute('data-rail') === 'false' && areaIds(v, 'right').join() === 'history' && areaIds(v, 'main').join() === 'prompt,inputs,output,api' && /320px/.test(right?.style.width ?? ''),
+    `left ${JSON.stringify(areaIds(v, 'left'))} rail ${left?.getAttribute('data-rail')}, right ${JSON.stringify(areaIds(v, 'right'))} width ${JSON.stringify(right?.style.width)}, middle ${JSON.stringify(areaIds(v, 'main'))}`
+  )
+  check(
+    'sidebars: the quota in a collapsed rail shows the small ring and its percentage',
+    Boolean(railQuota?.querySelector('[data-ig="quota-mini"] svg circle')) && /89%/.test(railQuota?.textContent ?? ''),
+    JSON.stringify(railQuota?.textContent ?? null)
+  )
+  railQuota?.querySelector('[data-ig="rail-open"]')?.click()
+  await waitUntil('the left sidebar to open', () => v.q('[data-ig-area="left"]')?.getAttribute('data-rail') === 'false')
+  const savedOpen = JSON.parse(v.ctx.store.layout ?? '{}')
+  const head = v.q('[data-ig-area="left"] [data-section="quota"] > header')
+  check(
+    'sidebars: a rail icon opens its sidebar, and the docked quota title shows the small ring and percentage',
+    savedOpen.sidebars?.left?.collapsed === false && Boolean(head?.querySelector('[data-ig="quota-mini"] svg circle')) && /89%/.test(head?.textContent ?? '') && v.q('[data-ig-area="left"] [data-section="quota"] [data-ig="quota-ring"]'),
+    `saved left ${JSON.stringify(savedOpen.sidebars?.left)}, title ${JSON.stringify(head?.textContent ?? null)}`
+  )
+  check('sidebars: unknown ids and sides in dock are dropped', JSON.stringify(savedOpen.dock) === JSON.stringify({ quota: 'left', history: 'right' }), JSON.stringify(savedOpen.dock))
+  v.q('[data-ig-area="left"] [data-ig="sidebar-toggle"]')?.click()
+  await waitUntil('the left sidebar to collapse', () => v.q('[data-ig-area="left"]')?.getAttribute('data-rail') === 'true')
+  check('sidebars: the caret collapses the sidebar to a rail again', v.q('[data-ig-area="left"]')?.getAttribute('data-rail') === 'true' && JSON.parse(v.ctx.store.layout ?? '{}').sidebars?.left?.collapsed === true, v.ctx.store.layout)
+  check('sidebars: the view renders without errors', v.errors.length === 0, v.errors[0]?.split('\n')[0] ?? '')
+  v.unmount()
+}
+
+// C7. the expand arrow: with the bars hidden, a collapsed section's strip shows a closed caret
+//     inside its open button, next to its icon
+{
+  const backend = createFakeBackend({ mode: 'auto', autoMs: 80 })
+  const v = await mountView(backend, { prefs: { hideBars: true }, layout: { order: ['prompt', 'inputs', 'output', 'api', 'quota', 'history'], collapsed: { prompt: true, quota: true } } })
+  await waitUntil('the quota percentage', () => /89%/.test(v.q('[data-section="quota"]')?.textContent ?? ''))
+  const strip = v.q('[data-section="prompt"] > header [data-ig="collapse"]')
+  const qstrip = v.q('[data-section="quota"] > header [data-ig="collapse"]')
+  check(
+    'expand arrow: a collapsed strip with the bars hidden shows a closed caret before its icon',
+    strip?.getAttribute('aria-expanded') === 'false' && Boolean(strip?.querySelector('[data-disclosure="closed"]')) && Boolean(strip?.querySelector('[data-codicon="edit"]')),
+    strip ? strip.innerHTML.slice(0, 200) : 'no strip button'
+  )
+  check('expand arrow: the collapsed quota strip shows the small ring and percentage next to its icon', Boolean(qstrip?.closest('header')?.querySelector('[data-ig="quota-mini"] svg circle')) && /89%/.test(qstrip?.closest('header')?.textContent ?? ''), JSON.stringify(qstrip?.closest('header')?.textContent ?? null))
+  v.unmount()
+}
+
 // D (tab round 2). The download name and its settings, the restore of a run's settings, the detail
 // view's named blocks and JSON colours. The view saves a download itself through a link with a
 // download name; this pass records each such click and cancels it, and keeps each blob the link

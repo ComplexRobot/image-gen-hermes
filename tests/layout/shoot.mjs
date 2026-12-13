@@ -395,11 +395,12 @@ async function openPage(cdp) {
     off()
     return how
   }
-  // `hold`: { pointer: {x, y}, ready: expression } keeps the pointer at that spot (a hover state)
-  // instead of moving it off the view, and waits for `ready` before the picture.
+  // `hold`: { pointer: {x, y}, buttons, ready } keeps the pointer at that spot (a hover state, or a
+  // drag still held with `buttons: 1`) instead of moving it off the view, and waits for `ready`
+  // before the picture.
   const screenshot = async (file, clip, hold) => {
     // Pointer off the view (no hover state left from the last click), transitions finished.
-    if (hold?.pointer) await mouse('mouseMoved', hold.pointer.x, hold.pointer.y)
+    if (hold?.pointer) await mouse('mouseMoved', hold.pointer.x, hold.pointer.y, hold.buttons ?? 0)
     else await mouse('mouseMoved', 110, opt.height - 12)
     if (hold?.ready) await waitFor('the held state before the screenshot', hold.ready, 4000)
     await evaluate(
@@ -500,6 +501,60 @@ function compareArrangement(expected, got, notes, when) {
 // Wait for the view to show its sections after an open, with the bar mode known.
 async function viewReady(page) {
   await page.waitFor('the view to show its sections', `${P('bars()')}.sections.length === 6`, 5000)
+}
+
+// Sidebars: the plugin's stored layout, a layout put in storage before the plugin registers, the
+// view's box, and each area (left, main, right) with its box, rail state and section ids.
+const LAYOUT_KEY = 'hermes.plugin.image-gen.layout'
+const savedLayout = page => page.evaluate(`JSON.parse(localStorage.getItem(${J(LAYOUT_KEY)}) || 'null')`)
+async function seedLayout(page, url, value) {
+  await load(page, url)
+  await page.evaluate(`localStorage.setItem(${J(LAYOUT_KEY)}, ${J(JSON.stringify(value))})`)
+  await load(page, url, { fresh: false })
+}
+const tabBox = page =>
+  page.evaluate(`(() => { const r = document.querySelector('[data-harness-workspace] [data-ig="tab"]').getBoundingClientRect(); return { left: Math.round(r.left), right: Math.round(r.right), top: Math.round(r.top), bottom: Math.round(r.bottom), width: Math.round(r.width), height: Math.round(r.height) } })()`)
+const areas = page =>
+  page.evaluate(
+    `Object.fromEntries([...document.querySelectorAll('[data-harness-workspace] [data-ig-area]')].map(a => { const r = a.getBoundingClientRect(); return [a.getAttribute('data-ig-area'), { rail: a.getAttribute('data-rail'), x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), ids: [...a.querySelectorAll('[data-section]')].map(s => s.getAttribute('data-section')) }] }))`
+  )
+const areaOf = key => `document.querySelector('[data-harness-workspace] [data-section=${J(key)}]')?.closest('[data-ig-area]')?.getAttribute('data-ig-area')`
+// Sections wider than the area that holds them, and areas that scroll sideways.
+const overflowing = page =>
+  page.evaluate(
+    `[...document.querySelectorAll('[data-harness-workspace] [data-ig-area]')].flatMap(a => { const box = a.getBoundingClientRect(); const out = [...a.querySelectorAll('[data-section]')].filter(s => { const r = s.getBoundingClientRect(); return r.left < box.left - 1 || r.right > box.right + 1 }).map(s => s.getAttribute('data-section') + ' in ' + a.getAttribute('data-ig-area')); if (a.scrollWidth > a.clientWidth + 1) out.push(a.getAttribute('data-ig-area') + ' scrolls sideways'); return out })`
+  )
+const DOCK_ORDER = ['prompt', 'inputs', 'output', 'api', 'quota', 'history']
+// The bottom-right corner after every area is scrolled to its end: the gear and the bars toggle,
+// whether each is the element found at its own centre (visible and clickable), and the sections
+// each covers.
+async function cornerButtons(page) {
+  await page.evaluate(P('scrollEnd()'))
+  await page.frames()
+  return page.evaluate(`(() => {
+    const ws = document.querySelector('[data-harness-workspace]')
+    const sections = [...ws.querySelectorAll('[data-section]')]
+    const one = sel => {
+      const el = ws.querySelector(sel)
+      if (!el) return null
+      const r = el.getBoundingClientRect()
+      const hit = document.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2)
+      const covers = sections.filter(s => { const q = s.getBoundingClientRect(); return !(q.right <= r.left || r.right <= q.left || q.bottom <= r.top || r.bottom <= q.top) }).map(s => s.getAttribute('data-section'))
+      return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height), clickable: Boolean(hit && el.contains(hit)), covers }
+    }
+    return { gear: one('[data-ig="download-gear"]'), toggle: one('[data-ig="bars-toggle"]') }
+  })()`)
+}
+function checkCorner(c, notes, problems) {
+  for (const [name, b] of Object.entries(c)) {
+    if (!b) {
+      problems.push(`no ${name} in the corner`)
+      continue
+    }
+    notes.push(`${name} at ${b.x},${b.y}: ${b.clickable ? 'clickable' : 'NOT clickable'}, covers ${b.covers.join(', ') || 'no section'}`)
+    if (!b.clickable) problems.push(`the ${name} is not the element at its own centre`)
+    if (b.covers.length) problems.push(`scrolled to the end, the ${name} covers ${b.covers.join(', ')}`)
+  }
 }
 
 // The form a user fills in: the prompt, the shape, quality and background pickers, and the input
@@ -673,6 +728,8 @@ function scenarios(ctx) {
         const after = await order(page)
         ctx.reordered = after
         notes.push(`order before: ${before.join(', ')}; after: ${after.join(', ')}`)
+        // The section lands where its placeholder was: right after the section it was dropped on.
+        if (after.indexOf(src) !== after.indexOf(dst) + 1) throw new Error(`${src} should land right after ${dst}`)
       }
     },
     {
@@ -751,6 +808,13 @@ function scenarios(ctx) {
         await page.click(gen)
         await page.waitFor('the run to be polled twice with Generate disabled', `(() => { const c = window.__harness.backend.current(); const g = ${P('generateInfo()')}; return c && c.polls >= 2 && g && g.disabled })()`, 6000)
         await sleep(1200)
+        // The timer over the output section counts whole seconds while the run waits.
+        const timer = await page.waitFor(
+          'the run timer over the output section',
+          `(() => { const t = document.querySelector('[data-harness-workspace] [data-section="output"] [data-ig="run-timer"]'); const m = t && /^(\\d+) s$/.exec(t.textContent); return m && Number(m[1]) >= 1 && t.textContent })()`,
+          3000
+        )
+        notes.push(`run timer over the output section: ${J(timer)}`)
         const c = await page.evaluate('window.__harness.backend.current()')
         notes.push(`run ${c.id} waiting, polled ${c.polls} times; API output starts: ${J(((await page.evaluate(P("sectionText('api')"))) || '').split('\n').slice(0, 2).join(' / ').slice(0, 220))}`)
         ctx.waitingPage = true
@@ -771,7 +835,9 @@ function scenarios(ctx) {
         await settle(page)
         await page.evaluate(P('scrollTop()'))
         const api = (await page.evaluate(P("sectionText('api')"))) || ''
-        notes.push(`output images before ${before.length}, after ${(await page.evaluate(P("images('output')"))).length}; API output has ${api.split('\n').length} lines, ${/x-codex-active-limit/.test(api) ? 'with' : 'without'} reply headers`)
+        const timerLeft = await page.evaluate(`Boolean(document.querySelector('[data-harness-workspace] [data-ig="run-timer"]'))`)
+        notes.push(`output images before ${before.length}, after ${(await page.evaluate(P("images('output')"))).length}; API output has ${api.split('\n').length} lines, ${/x-codex-active-limit/.test(api) ? 'with' : 'without'} reply headers; run timer ${timerLeft ? 'still shown' : 'gone'}`)
+        if (timerLeft) throw new Error('the run timer is still shown after the run ended')
       }
     },
     {
@@ -1006,6 +1072,12 @@ function scenarios(ctx) {
           `${P('bars()')}.sections.filter(s => s.collapsed).every(s => s.headVisible && s.rect.h <= 36)`,
           3000
         )
+        // Each strip's open button shows the expand arrow, a closed caret, next to the icon.
+        const carets = await page.evaluate(
+          `[...document.querySelectorAll('[data-harness-workspace] [data-section][data-collapsed="true"]')].map(s => ({ key: s.getAttribute('data-section'), caret: Boolean(s.querySelector(':scope > header [data-ig="collapse"] [data-disclosure="closed"]')), icon: Boolean(s.querySelector(':scope > header [data-ig="collapse"] [data-codicon]:not([data-disclosure])')) }))`
+        )
+        notes.push(`expand arrows: ${carets.map(c => `${c.key} ${c.caret ? 'caret' : 'NO caret'}${c.icon ? ' and icon' : ', NO icon'}`).join(', ')}`)
+        if (carets.length !== 3 || carets.some(c => !c.caret || !c.icon)) throw new Error('a collapsed strip lacks the expand arrow or its icon in its open button')
         // The strip's icon opens the section again (history), the other two stay as strips.
         const strip = await page.evaluate(P(`inHead('history', 'collapse')`))
         if (!strip) throw new Error('no icon button in the history strip')
@@ -1038,7 +1110,9 @@ function scenarios(ctx) {
         await offView(page)
         await page.waitFor('the bars to stay hidden', `${P('bars()')}.mode === 'hidden' && ${P('bars()')}.sections.every(s => s.collapsed || !s.headVisible)`, 3000)
         await page.evaluate(P('scrollTop()'))
-        notes.push(`dragged ${src} by its cluster's ${from.how} onto ${dst} with ${how} input; order before ${before.join(', ')}; after ${(await order(page)).join(', ')}`)
+        const afterOrder = await order(page)
+        notes.push(`dragged ${src} by its cluster's ${from.how} onto ${dst} with ${how} input; order before ${before.join(', ')}; after ${afterOrder.join(', ')}`)
+        if (afterOrder.indexOf(src) !== afterOrder.indexOf(dst) + 1) throw new Error(`${src} should land right after ${dst}`)
       }
     },
     {
@@ -1112,6 +1186,8 @@ function scenarios(ctx) {
         const target = await page.evaluate(P(`point('section', ${J(before[2])})`))
         await page.drag(from, { x: Math.round(target.rect.x + target.rect.w * 0.75), y: Math.round(target.rect.y + Math.min(target.rect.h * 0.75, target.rect.h - 8)) })
         await page.waitFor('the section order to change', `${J(before)}.join() !== ${P('sections()')}.list.map(s => s.key).join()`, 3000)
+        const dropped = await order(page)
+        if (dropped.indexOf(before[0]) !== dropped.indexOf(before[2]) + 1) throw new Error(`${before[0]} should land right after ${before[2]}, the order is ${dropped.join(', ')}`)
         await page.click(await page.evaluate(P(`point('collapse', 'quota')`)))
         await page.waitFor('the quota section to collapse', `${headOf('quota')}?.collapsed === true`, 3000)
         const r0 = (await barsOf(page)).sections.find(s => s.key === 'api').rect
@@ -1193,6 +1269,264 @@ function scenarios(ctx) {
         const right = Math.max(prompt.rect.x + prompt.rect.w, list.rect.x + list.rect.w) + 12
         const bottom = Math.max(prompt.rect.y + prompt.rect.h, list.rect.y + list.rect.h) + 12
         return { clip: { x, y, width: right - x, height: bottom - y }, hold: { pointer: { x: 110, y: opt.height - 12 }, ready: OPEN_SHAPES } }
+      }
+    },
+    // Drag and drop: the dragged section follows the pointer and a placeholder holds its landing
+    // place in the layout; the picture is taken with the button still held, then it is released.
+    {
+      name: 'mid-drag',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const before = await order(page)
+        const src = before[0]
+        const dst = before[2]
+        const start = (await page.evaluate(P('sections()'))).list.find(s => s.key === src).rect
+        const from = await page.evaluate(P(`point('drag', ${J(src)})`))
+        if (!from) throw new Error(`no drag handle found in the ${src} section`)
+        const target = await page.evaluate(P(`point('section', ${J(dst)})`))
+        const to = { x: Math.round(target.rect.x + target.rect.w * 0.75), y: Math.round(target.rect.y + Math.min(target.rect.h * 0.75, target.rect.h - 8)) }
+        const ready = `(() => { const ws = document.querySelector('[data-harness-workspace]'); const el = ws.querySelector('[data-section=${J(src)}]'); const ph = ws.querySelectorAll('[data-ig="drop-placeholder"]'); if (!el || ph.length !== 1) return null; const r = el.getBoundingClientRect(); const p = ph[0].getBoundingClientRect(); const inside = r.left <= ${to.x} && r.right >= ${to.x} && r.top <= ${to.y} && r.bottom >= ${to.y}; const box = o => ({ x: Math.round(o.left), y: Math.round(o.top), w: Math.round(o.width), h: Math.round(o.height) }); const cs = getComputedStyle(el); return cs.position === 'fixed' && inside && !ph[0].hasAttribute('data-section') && ws.querySelectorAll('[data-section]').length === 6 && { section: box(r), placeholder: box(p), area: ph[0].closest('[data-ig-area]')?.getAttribute('data-ig-area'), background: cs.backgroundColor, opacity: cs.opacity } })()`
+        await page.mouse('mouseMoved', from.x, from.y)
+        await page.mouse('mousePressed', from.x, from.y, 1)
+        try {
+          for (let i = 1; i <= 16; i++) {
+            await page.mouse('mouseMoved', Math.round(from.x + ((to.x - from.x) * i) / 16), Math.round(from.y + ((to.y - from.y) * i) / 16), 1)
+            await sleep(20)
+          }
+          const s = await page.waitFor('the section to follow the pointer with one placeholder in the layout', ready, 3000)
+          notes.push(`holding ${src} at ${to.x},${to.y} over ${dst}: the section at ${s.section.x},${s.section.y} ${s.section.w}x${s.section.h} (started at ${start.x},${start.y}); the placeholder in the ${s.area} area at ${s.placeholder.x},${s.placeholder.y} ${s.placeholder.w}x${s.placeholder.h}; the moving section's background ${s.background}, opacity ${s.opacity}`)
+          if (Math.abs(s.section.x - start.x) < 40 && Math.abs(s.section.y - start.y) < 40) throw new Error('the dragged section did not move with the pointer')
+          if (Math.abs(s.placeholder.h - s.section.h) > 2) throw new Error('the placeholder is not the height of the dragged section')
+        } catch (e) {
+          await page.mouse('mouseReleased', to.x, to.y, 0)
+          throw e
+        }
+        return {
+          hold: { pointer: to, buttons: 1, ready },
+          after: async () => {
+            await page.mouse('mouseReleased', to.x, to.y, 0)
+            await page.waitFor(
+              'the section to land where the placeholder was',
+              `(() => { const ws = document.querySelector('[data-harness-workspace]'); const el = ws.querySelector('[data-section=${J(src)}]'); return el && !ws.querySelector('[data-ig="drop-placeholder"]') && getComputedStyle(el).position !== 'fixed' })()`,
+              3000
+            )
+            const after = await order(page)
+            notes.push(`released: order before ${before.join(', ')}; after ${after.join(', ')}`)
+            if (after.indexOf(src) !== after.indexOf(dst) + 1) throw new Error(`${src} should land right after ${dst}`)
+          }
+        }
+      }
+    },
+    // Sidebars: Prompt dragged past the page's left edge (over the app's own sidebar) docks left,
+    // Image quota dragged to the page's right edge docks right; the docked quota's title shows the
+    // small ring and its percentage.
+    {
+      name: 'docked-sidebars',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        let tab = await tabBox(page)
+        let from = await page.evaluate(P(`point('drag', 'prompt')`))
+        let how = await page.drag(from, { x: tab.left - 40, y: Math.round(tab.top + tab.height / 2) })
+        await page.waitFor('Prompt to dock in the left sidebar', `${areaOf('prompt')} === 'left'`, 3000)
+        notes.push(`dragged prompt by its ${from.how} to x ${tab.left - 40}, 40 px past the page's left edge, with ${how} input`)
+        tab = await tabBox(page)
+        from = await page.evaluate(P(`point('drag', 'quota')`))
+        how = await page.drag(from, { x: tab.right - 6, y: Math.round(tab.top + tab.height / 2) })
+        await page.waitFor('Image quota to dock in the right sidebar', `${areaOf('quota')} === 'right'`, 3000)
+        notes.push(`dragged quota by its ${from.how} to x ${tab.right - 6}, 6 px inside the page's right edge, with ${how} input`)
+        await page.waitFor(
+          'the docked quota title to show the small ring and its percentage',
+          `(() => { const h = document.querySelector('[data-harness-workspace] [data-section="quota"] > header'); return Boolean(h && h.querySelector('[data-ig="quota-mini"] svg circle') && /\\d+%/.test(h.textContent)) })()`,
+          3000
+        )
+        await offView(page)
+        const a = await areas(page)
+        const saved = await savedLayout(page)
+        const over = await overflowing(page)
+        const title = await page.evaluate(`document.querySelector('[data-harness-workspace] [data-section="quota"] > header').textContent`)
+        notes.push(`areas: ${Object.entries(a).map(([k, v]) => `${k} ${v.w}px ${J(v.ids)}${v.rail === 'true' ? ' rail' : ''}`).join('; ')}; quota title ${J(title)}`)
+        notes.push(`saved dock ${J(saved?.dock)}, sidebars ${J(saved?.sidebars)}, version ${saved?.version}`)
+        const problems = []
+        if (a.left?.ids.join() !== 'prompt' || a.left.rail !== 'false' || a.left.w < 200) problems.push('the left sidebar should be open, at least 200 px wide, with Prompt')
+        if (a.right?.ids.join() !== 'quota' || a.right.rail !== 'false' || a.right.w < 200) problems.push('the right sidebar should be open, at least 200 px wide, with Image quota')
+        if (a.main?.ids.length !== 4) problems.push('the middle should hold the other four sections')
+        if (J(saved?.dock) !== J({ prompt: 'left', quota: 'right' }) || saved?.version !== 2) problems.push('the stored layout should be version 2 with the two docks')
+        if (over.length) problems.push(`sections wider than their area: ${over.join(', ')}`)
+        // The open right sidebar leaves the gear and the toggle visible, clickable and over no section.
+        checkCorner(await cornerButtons(page), notes, problems)
+        await page.evaluate(P('scrollTop()'))
+        if (problems.length) throw new Error(problems.join('; '))
+      }
+    },
+    // Both sidebars collapsed to rails of icons, the quota's small ring and percentage in place of
+    // its icon; API output dropped on the right rail leaves the rail collapsed.
+    {
+      name: 'rails-collapsed',
+      async run(page, notes) {
+        await seedLayout(page, url, {
+          version: 2,
+          order: DOCK_ORDER,
+          collapsed: {},
+          sizes: {},
+          dock: { prompt: 'left', inputs: 'left', quota: 'right', history: 'right' },
+          sidebars: { left: { collapsed: false, width: 300 }, right: { collapsed: false, width: 300 } }
+        })
+        await openView(page, notes)
+        await viewReady(page)
+        for (const side of ['left', 'right']) {
+          const p = await page.evaluate(
+            `(() => { const b = document.querySelector('[data-harness-workspace] [data-ig-area=${J(side)}] [data-ig="sidebar-toggle"]'); if (!b) return null; const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), label: b.getAttribute('aria-label') } })()`
+          )
+          if (!p) throw new Error(`no collapse caret on the ${side} sidebar`)
+          await page.click(p)
+          await page.waitFor(`the ${side} sidebar to collapse to a rail`, `document.querySelector('[data-harness-workspace] [data-ig-area=${J(side)}]')?.getAttribute('data-rail') === 'true'`, 3000)
+          notes.push(`clicked ${J(p.label)}: the ${side} sidebar is a rail`)
+        }
+        const rail = (await areas(page)).right
+        const from = await page.evaluate(P(`point('drag', 'api')`))
+        const how = await page.drag(from, { x: rail.x + Math.round(rail.w / 2), y: rail.y + Math.round(rail.h / 2) })
+        await page.waitFor('API output to dock on the right rail, which stays collapsed', `${areaOf('api')} === 'right' && document.querySelector('[data-harness-workspace] [data-ig-area="right"]').getAttribute('data-rail') === 'true'`, 3000)
+        notes.push(`dragged api by its ${from.how} onto the right rail with ${how} input`)
+        await page.waitFor(
+          'the quota rail item to show the small ring and percentage',
+          `(() => { const q = document.querySelector('[data-harness-workspace] [data-ig-area="right"] [data-section="quota"]'); return Boolean(q && q.querySelector('[data-ig="quota-mini"] svg circle') && /\\d+%/.test(q.textContent)) })()`,
+          3000
+        )
+        await offView(page)
+        const a = await areas(page)
+        const icons = await page.evaluate(
+          `Object.fromEntries(['left', 'right'].map(side => [side, [...document.querySelectorAll('[data-harness-workspace] [data-ig-area=' + JSON.stringify(side) + '] [data-section]')].map(s => s.getAttribute('data-section') + ':' + (s.querySelector('[data-ig="quota-mini"]') ? 'ring ' + s.textContent.trim() : s.querySelector('[data-codicon]')?.getAttribute('data-codicon') ?? 'none'))]))`
+        )
+        const saved = await savedLayout(page)
+        notes.push(`rails: left ${a.left?.w}px ${J(icons.left)}, right ${a.right?.w}px ${J(icons.right)}; saved sidebars ${J(saved?.sidebars)}`)
+        const problems = []
+        if (!(a.left?.w <= 48) || !(a.right?.w <= 48)) problems.push('a rail is wider than 48 px')
+        if (a.left?.ids.join() !== 'prompt,inputs' || a.right?.ids.join() !== 'quota,history,api') problems.push(`rails hold left ${J(a.left?.ids)}, right ${J(a.right?.ids)}`)
+        if ([...icons.left, ...icons.right].some(t => /:none$/.test(t))) problems.push('a rail item has no icon')
+        if (!icons.right.some(t => /^quota:ring \d+%$/.test(t))) problems.push('the quota rail item does not show the small ring and percentage')
+        if (saved?.sidebars?.left?.collapsed !== true || saved?.sidebars?.right?.collapsed !== true || saved?.dock?.api !== 'right') problems.push('the stored layout does not keep both rails collapsed with api docked right')
+        // The right rail leaves the gear and the toggle visible, clickable and over no section.
+        checkCorner(await cornerButtons(page), notes, problems)
+        await page.evaluate(P('scrollTop()'))
+        if (problems.length) throw new Error(problems.join('; '))
+      }
+    },
+    // A layout saved by the build before sidebars (no version, no dock) opens with every section in
+    // the middle, its order, collapse and size kept; the next change saves it as version 2.
+    {
+      name: 'old-saved-layout',
+      async run(page, notes) {
+        const old = { order: ['history', 'quota', 'prompt', 'inputs', 'output', 'api'], collapsed: { quota: true }, sizes: { api: { w: 520, h: 210 } } }
+        await seedLayout(page, url, old)
+        await openView(page, notes)
+        await viewReady(page)
+        const a = await areas(page)
+        const s = (await page.evaluate(P('sections()'))).list
+        const api = s.find(x => x.key === 'api')
+        notes.push(`stored before: ${J(old)}`)
+        notes.push(`areas ${J(Object.keys(a))}; middle order ${J(a.main?.ids)}; quota collapsed ${s.find(x => x.key === 'quota')?.collapsedAttr}; api ${api?.rect.w}px wide`)
+        const problems = []
+        if (Object.keys(a).join() !== 'main' || a.main.ids.join() !== old.order.join()) problems.push('every section should load in the middle in the saved order')
+        if (s.find(x => x.key === 'quota')?.collapsedAttr !== 'true') problems.push('Image quota should stay collapsed')
+        if (api?.rect.w !== 520) problems.push(`API output should keep its 520 px width, it is ${api?.rect.w}`)
+        if (problems.length) throw new Error(problems.join('; '))
+        await page.click(await page.evaluate(P(`point('collapse', 'history')`)))
+        await page.waitFor('History to collapse', `${headOf('history')}?.collapsed === true`, 3000)
+        const saved = await savedLayout(page)
+        notes.push(`after collapsing History the stored layout is ${J(saved)}`)
+        if (saved?.version !== 2 || saved.order?.join() !== old.order.join() || J(saved.dock) !== '{}' || !saved.sidebars?.left || !saved.sidebars?.right || saved.sizes?.api?.w !== 520 || !saved.collapsed?.quota)
+          throw new Error('the next change should save version 2 with the old order, collapse and size, an empty dock and both sidebars')
+        await page.evaluate(P('scrollTop()'))
+      }
+    },
+    // A narrow page: the window at 700 px makes the page 476 px wide, narrower than two open 280 px
+    // sidebars plus 200 px for the middle, so both draw as rails without changing what is stored;
+    // with room again they open.
+    {
+      name: 'narrow-page',
+      async run(page, notes) {
+        await seedLayout(page, url, {
+          version: 2,
+          order: DOCK_ORDER,
+          collapsed: {},
+          sizes: {},
+          dock: { prompt: 'left', quota: 'right' },
+          sidebars: { left: { collapsed: false, width: 280 }, right: { collapsed: false, width: 280 } }
+        })
+        await openView(page, notes)
+        await viewReady(page)
+        const wide = await areas(page)
+        if (wide.left?.rail !== 'false' || wide.right?.rail !== 'false') throw new Error('at 1440 px both sidebars should be open')
+        const size = width => page.send('Emulation.setDeviceMetricsOverride', { width, height: opt.height, deviceScaleFactor: 1, mobile: false })
+        try {
+          await size(700)
+          const w = await page.waitFor('the page to be 476 px wide', `(() => { const w = Math.round(document.querySelector('[data-harness-workspace] [data-ig="tab"]').getBoundingClientRect().width); return w === 476 && w })()`, 3000)
+          await page.waitFor('both open sidebars to draw as rails', `[...document.querySelectorAll('[data-harness-workspace] [data-ig-area="left"],[data-harness-workspace] [data-ig-area="right"]')].every(a => a.getAttribute('data-rail') === 'true')`, 3000)
+          await page.evaluate(P('scrollTop()'))
+          const a = await areas(page)
+          const saved = await savedLayout(page)
+          const over = await overflowing(page)
+          notes.push(`page ${w}px: left ${a.left.w}px rail, middle ${a.main.w}px, right ${a.right.w}px rail; saved sidebars ${J(saved?.sidebars)}; overflow ${over.length ? over.join(', ') : 'none'}`)
+          const problems = []
+          if (saved?.sidebars?.left?.collapsed !== false || saved?.sidebars?.right?.collapsed !== false) problems.push('the stored sidebars should stay open')
+          if (a.main.w < 200) problems.push(`the middle is ${a.main.w} px wide`)
+          if (over.length) problems.push(`overflow: ${over.join(', ')}`)
+          if (problems.length) throw new Error(problems.join('; '))
+        } catch (e) {
+          await size(1440)
+          throw e
+        }
+        return {
+          after: async () => {
+            await size(1440)
+            await page.waitFor('the sidebars to open again with room', `[...document.querySelectorAll('[data-harness-workspace] [data-ig-area="left"],[data-harness-workspace] [data-ig-area="right"]')].every(a => a.getAttribute('data-rail') === 'false')`, 3000)
+            notes.push('window back at 1440 px: both sidebars open again')
+          }
+        }
+      }
+    },
+    // The timer during a run with the bars hidden and the pointer over the output section: the
+    // timer in the body's top-left corner, the cluster with Download in the top-right corner, apart.
+    {
+      name: 'timer-and-download',
+      async run(page, notes) {
+        await load(page, url, { query: '&newestDone=1' })
+        await openView(page, notes)
+        await viewReady(page)
+        await hideBars(page)
+        await page.waitFor('the latest output image', `(${P("images('output')")} || []).some(i => i.complete)`, 5000)
+        const box = await page.evaluate(P("point('textarea')"))
+        if (!box) throw new Error('no prompt text box found')
+        await page.click(box)
+        await page.send('Input.insertText', { text: 'A red apple on a plain white table.' })
+        const gen = await page.waitFor('Generate to be enabled', `(() => { const p = ${P("point('generate')")}; return p && !p.disabled && p })()`, 3000)
+        await page.click(gen)
+        await page.waitFor('the run timer to count', `/^\\d+ s$/.test(document.querySelector('[data-harness-workspace] [data-section="output"] [data-ig="run-timer"]')?.textContent ?? '')`, 5000)
+        const at = await hoverSection(page, 'output')
+        const measure = `(() => {
+          const s = document.querySelector('[data-harness-workspace] [data-section="output"]')
+          const t = s.querySelector('[data-ig="run-timer"]')
+          const d = [...s.querySelectorAll('[data-ig="output-download"]')].find(el => getComputedStyle(el).visibility === 'visible' && el.getBoundingClientRect().width > 0)
+          if (!t || !d) return null
+          const box = el => { const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } }
+          const a = box(t), b = box(d)
+          if (b.w === 0) return null
+          const hit = document.elementFromPoint(b.x + b.w / 2, b.y + b.h / 2)
+          const apart = a.x + a.w <= b.x || b.x + b.w <= a.x || a.y + a.h <= b.y || b.y + b.h <= a.y
+          return { timer: a, text: t.textContent, download: b, apart, clickable: Boolean(hit && d.contains(hit)), hit: hit ? hit.tagName.toLowerCase() + (hit.getAttribute('data-ig') ? '[data-ig=' + hit.getAttribute('data-ig') + ']' : '') + '.' + String(hit.className?.baseVal ?? hit.className).split(' ').join('.') : 'nothing', disabled: d.disabled === true, section: box(s) }
+        })()`
+        const m = await page.waitFor('the timer and the cluster with Download both shown', measure, 3000)
+        notes.push(`timer ${J(m.text)} at ${m.timer.x},${m.timer.y} ${m.timer.w}x${m.timer.h}; Download at ${m.download.x},${m.download.y} ${m.download.w}x${m.download.h}; ${m.apart ? 'apart' : 'OVERLAPPING'}; Download ${m.clickable ? 'clickable' : `NOT clickable (found ${m.hit})`}${m.disabled ? ', disabled during the run' : ''}`)
+        if (!m.apart || !m.clickable) throw new Error('the timer covers the output section\'s Download button')
+        const s = m.section
+        return {
+          hold: { pointer: at, ready: `(${measure})?.apart === true` },
+          clip: { x: Math.max(0, s.x - 10), y: Math.max(0, s.y - 10), width: s.w + 20, height: Math.min(s.h, 420) + 20, scale: 2 }
+        }
       }
     },
     // Tab round 2, the history detail: named blocks that collapse, the inputs' original names, JSON
@@ -1654,10 +1988,12 @@ async function main() {
     const pageBefore = page
     let clip
     let hold
+    let after
     try {
       const r = await sc.run(page, notes)
       clip = r?.clip
       hold = r?.hold
+      after = r?.after
     } catch (e) {
       entry.status = 'failed'
       entry.error = e.message
@@ -1677,6 +2013,16 @@ async function main() {
     } catch (e) {
       entry.status = 'failed'
       entry.error = `${entry.error ? `${entry.error}; ` : ''}screenshot: ${e.message}`
+    }
+    // `after`: the scenario's steps that follow its picture (a held drag released, the window
+    // size put back).
+    if (after) {
+      try {
+        await after()
+      } catch (e) {
+        entry.status = 'failed'
+        entry.error = `${entry.error ? `${entry.error}; ` : ''}after the picture: ${e.message}`
+      }
     }
     report.scenarios.push(entry)
     log(`${entry.status === 'ok' ? 'OK  ' : 'FAIL'}  ${file}${entry.error ? `  — ${entry.error}` : ''}`)

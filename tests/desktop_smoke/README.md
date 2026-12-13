@@ -43,3 +43,14 @@ What it checks:
   no download button, and the next good run shows its image again; a resumed run that the backend
   answers with a saved failed record (the dashboard restarted) and a run it does not know (404)
   both end as failed runs.
+- The run timer: a run shows an elapsed timer over the output section from the moment Generate is
+  pressed, `pendingRun` saves that start on the page's clock, a resumed run counts from it (and
+  the API output's waiting count with it), an older `pendingRun` without it counts from its
+  `startedAt`, and the timer goes away when the run ends.
+- The sidebars: an older saved `layout` (no version, no dock) loads every section in the middle
+  with its order, collapse and size, and the next change saves version 2 with `dock` and
+  `sidebars`; a docked layout draws a left rail and a right sidebar, the quota in the rail and in a
+  docked title shows the small ring and its percentage, a rail icon opens its sidebar and the
+  caret collapses it again, and unknown ids and sides in `dock` are dropped.
+- The expand arrow: with the bars hidden, a collapsed section's strip shows a closed caret before
+  its icon, and the collapsed quota strip shows the small ring and percentage.

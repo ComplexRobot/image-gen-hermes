@@ -68,6 +68,20 @@ Scenarios, in order:
 | 26-persist-after-reload | the page reloaded with the same storage; all four and the form came back |
 | 27-persist-after-restart | Chromium quit with Browser.close and started again on the same profile folder; all four and the form came back |
 | 28-shape-picker-open | the shape picker clicked; its list open with the fifteen ratios under Square, Landscape and Portrait (cropped) |
+| 29-mid-drag | the first section held mid-drag over the third: it follows the pointer at a fixed position with one placeholder (no `data-section`) of its height in the layout; the picture is taken with the button held, then the release drops it right after the third |
+| 30-docked-sidebars | Prompt dragged 40 px past the page's left edge docks left, Image quota dragged to the right edge docks right; both sidebars open and at least 200 px wide, the docked quota's title shows the small ring and percentage, layout version 2 saved with the docks |
+| 31-rails-collapsed | a stored layout with two sections docked on each side; both carets clicked to rails, API output dropped on the right rail (it stays a rail); every rail item shows its icon, the quota the small ring and percentage |
+| 32-old-saved-layout | a layout saved before sidebars (no version, no dock): every section in the middle with its order, collapse and 520 px width; the next change saves version 2 with an empty dock |
+| 33-narrow-page | the window at 700 px makes the page 476 px wide: two open 280 px sidebars draw as rails with nothing overflowing and the stored state unchanged; back at 1440 px they open again |
+| 34-timer-and-download | `newestDone=1`, bars hidden, a run going and the pointer over Latest output: the timer in the body's top-left corner and the cluster's Download apart, Download the element at its own centre (cropped) |
+
+30 and 31 also check, with every area scrolled to its end, that the gear and the bars toggle are
+each the element at their own centre and cover no section while a right sidebar or rail is shown.
+
+03, 22 and 25 also check that the dragged section lands right after the section it was dropped on,
+07 checks the run timer over the output section and 08 that it is gone, and 21 checks the expand
+arrow (a closed caret before the icon) in each collapsed strip. A scenario can return `hold` with
+`buttons: 1` to take its picture during a drag, and `after` for the steps that follow the picture.
 
 Exit code 0 when every scenario reached its state, 1 when one did not, 2 for a harness failure.
 A scenario reaching its state does not mean the layout is right: look at every screenshot.
