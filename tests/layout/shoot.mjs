@@ -517,7 +517,7 @@ function scenarios(ctx) {
         const tabs = await page.evaluate(`document.querySelectorAll('[data-harness-tab]').length`)
         notes.push(`title-bar button then palette command: ${tabs - 1} plugin tab, workspace ${J(ws)}`)
         await settle(page)
-        if (s.list.length !== 6) throw new Error(`expected six sections, found ${s.list.length}`)
+        if (s.list.length !== 7) throw new Error(`expected seven sections, found ${s.list.length}`)
       }
     },
     {

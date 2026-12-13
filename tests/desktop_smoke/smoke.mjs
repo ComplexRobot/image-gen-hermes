@@ -20,7 +20,7 @@ import { readSdkSurface, rewriteSpecifiers, staticPluginChecks } from './sdk-sur
 // the default is desktop/plugin.js in this repository, wherever the command runs from.
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
 const pluginPath = path.resolve(process.argv[2] || process.env.IMAGE_GEN_PLUGIN || path.join(REPO, 'desktop/plugin.js'))
-const EXPECTED_ID = process.env.IMAGE_GEN_PLUGIN_ID || 'image-gen'
+const EXPECTED_ID = process.env.IMAGE_GEN_PLUGIN_ID || 'image-gen-trial-break'
 const EXPECTED_ROUTE = '/image-gen' // the fallback page's path
 
 const results = []

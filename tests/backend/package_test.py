@@ -16,7 +16,7 @@ class PackageTest(unittest.TestCase):
         import yaml
 
         data = yaml.safe_load((REPO / "plugin.yaml").read_text(encoding="utf-8"))
-        self.assertEqual(data["name"], "image-gen")
+        self.assertEqual(data["name"], "image-gen-trial-break")
         self.assertEqual(data.get("provides_tools"), [])
 
     def test_dashboard_manifest_points_at_plugin_api(self):
