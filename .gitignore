@@ -1,2 +1,5 @@
 .worktrees/
 __pycache__/
+# test harness: pinned npm packages and layout screenshots
+tests/node_modules/
+tests/layout/out/

@@ -1,0 +1,611 @@
+// Canned records and a fake backend that answers the Shared contract's routes the way
+// `ctx.rest` would: it resolves with the JSON reply, and for an HTTP error it throws
+// Error("<status>: <JSON body>") with `statusCode`, the shape the app's REST transport throws.
+// Runs in Node (load test) and in the browser (layout page): no Node or DOM APIs.
+
+// ---------------------------------------------------------------------------------------------
+// PNG encoding (stored deflate blocks, so no zlib is needed)
+
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256)
+  for (let n = 0; n < 256; n++) {
+    let c = n
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+    t[n] = c >>> 0
+  }
+  return t
+})()
+
+function crc32(bytes, start = 0, end = bytes.length) {
+  let c = 0xffffffff
+  for (let i = start; i < end; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xff] ^ (c >>> 8)
+  return (c ^ 0xffffffff) >>> 0
+}
+
+function adler32(bytes) {
+  let a = 1
+  let b = 0
+  for (let i = 0; i < bytes.length; i++) {
+    a = (a + bytes[i]) % 65521
+    b = (b + a) % 65521
+  }
+  return ((b << 16) | a) >>> 0
+}
+
+export function encodePng(width, height, paint) {
+  const raw = new Uint8Array(height * (width * 4 + 1))
+  let p = 0
+  for (let y = 0; y < height; y++) {
+    raw[p++] = 0
+    for (let x = 0; x < width; x++) {
+      const [r, g, b, a = 255] = paint(x, y)
+      raw[p++] = r
+      raw[p++] = g
+      raw[p++] = b
+      raw[p++] = a
+    }
+  }
+  const blocks = Math.ceil(raw.length / 65535) || 1
+  const z = new Uint8Array(2 + raw.length + blocks * 5 + 4)
+  let q = 0
+  z[q++] = 0x78
+  z[q++] = 0x01
+  for (let i = 0; i < blocks; i++) {
+    const chunk = raw.subarray(i * 65535, Math.min(raw.length, (i + 1) * 65535))
+    z[q++] = i === blocks - 1 ? 1 : 0
+    z[q++] = chunk.length & 0xff
+    z[q++] = chunk.length >>> 8
+    z[q++] = ~chunk.length & 0xff
+    z[q++] = (~chunk.length >>> 8) & 0xff
+    z.set(chunk, q)
+    q += chunk.length
+  }
+  const ad = adler32(raw)
+  z[q++] = ad >>> 24
+  z[q++] = (ad >>> 16) & 0xff
+  z[q++] = (ad >>> 8) & 0xff
+  z[q++] = ad & 0xff
+
+  const chunks = []
+  const chunk = (type, data) => {
+    const out = new Uint8Array(12 + data.length)
+    const dv = new DataView(out.buffer)
+    dv.setUint32(0, data.length)
+    for (let i = 0; i < 4; i++) out[4 + i] = type.charCodeAt(i)
+    out.set(data, 8)
+    dv.setUint32(8 + data.length, crc32(out, 4, 8 + data.length))
+    chunks.push(out)
+  }
+  const ihdr = new Uint8Array(13)
+  const dv = new DataView(ihdr.buffer)
+  dv.setUint32(0, width)
+  dv.setUint32(4, height)
+  ihdr[8] = 8
+  ihdr[9] = 6
+  chunk('IHDR', ihdr)
+  chunk('IDAT', z.subarray(0, q))
+  chunk('IEND', new Uint8Array(0))
+  const sig = [137, 80, 78, 71, 13, 10, 26, 10]
+  const total = sig.length + chunks.reduce((n, c) => n + c.length, 0)
+  const png = new Uint8Array(total)
+  png.set(sig, 0)
+  let o = sig.length
+  for (const c of chunks) {
+    png.set(c, o)
+    o += c.length
+  }
+  return png
+}
+
+export function toBase64(bytes) {
+  if (typeof Buffer !== 'undefined') return Buffer.from(bytes).toString('base64')
+  let s = ''
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000))
+  return btoa(s)
+}
+
+export const pngDataUrl = (w, h, paint) => {
+  const bytes = encodePng(w, h, paint)
+  return { dataUrl: `data:image/png;base64,${toBase64(bytes)}`, bytes: bytes.length }
+}
+
+// Simple pictures, so screenshots show which image is where.
+export const paints = {
+  // green: the picture a run made during this page's life, so it differs from the canned red one.
+  apple: (size, green = false) => (x, y) => {
+    const cx = size / 2
+    const cy = size * 0.55
+    const r = size * 0.28
+    const d = Math.hypot(x - cx, y - cy)
+    const shade = Math.round((d / r) * 40)
+    if (d < r) return green ? [120 - shade, 200 - shade, 60, 255] : [214 - shade, 38, 46, 255]
+    const leaf = Math.hypot(x - cx - size * 0.08, y - size * 0.22)
+    if (leaf < size * 0.07) return green ? [40, 110, 50, 255] : [60, 150, 70, 255]
+    if (Math.abs(x - cx) < size * 0.012 && y > size * 0.2 && y < size * 0.3) return [90, 60, 30, 255]
+    return y > size * 0.78 ? [236, 232, 226, 255] : [250, 249, 246, 255]
+  },
+  figure: (w, h) => (x, y) => {
+    const t = y / h
+    const sky = [40 + Math.round(t * 60), 80 + Math.round(t * 40), 170 - Math.round(t * 50), 255]
+    const head = Math.hypot(x - w / 2, y - h * 0.3) < w * 0.12
+    const body = Math.abs(x - w / 2) < w * 0.16 - (y - h * 0.42) * 0.05 && y > h * 0.42 && y < h * 0.85
+    if (head) return [245, 205, 120, 255]
+    if (body) return [240, 180, 60, Math.round(250 + (x % 5))]
+    return x < w * 0.5 ? sky : [sky[0], sky[1], sky[2], 0]
+  },
+  tile: (w, h, hue) => (x, y) => {
+    const stripe = Math.floor((x + y) / 14) % 2
+    const base = hslToRgb(hue, 0.55, stripe ? 0.55 : 0.45)
+    const border = x < 3 || y < 3 || x >= w - 3 || y >= h - 3
+    return border ? [255, 255, 255, 255] : [...base, 255]
+  }
+}
+
+function hslToRgb(h, s, l) {
+  const k = n => (n + h / 30) % 12
+  const a = s * Math.min(l, 1 - l)
+  const f = n => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)))
+  return [Math.round(f(0) * 255), Math.round(f(8) * 255), Math.round(f(4) * 255)]
+}
+
+// ---------------------------------------------------------------------------------------------
+// record helpers
+
+const SIZES = { square: '1024x1024', portrait: '1024x1536', landscape: '1536x1024' }
+const pad = n => String(n).padStart(2, '0')
+
+function localStamp(d) {
+  return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`
+}
+function isoWithOffset(d) {
+  const off = -d.getTimezoneOffset()
+  const sign = off >= 0 ? '+' : '-'
+  const abs = Math.abs(off)
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`
+}
+let hexCounter = 0x3f9a01c2
+const nextHex = () => ((hexCounter = (hexCounter * 1103515245 + 12345) >>> 0) >>> 0).toString(16).padStart(8, '0')
+export const runId = d => `${localStamp(d)}-${nextHex()}`
+
+function replyHeaders({ requestId, usedPercent, resetAt, nowSec, withQuota = true, status = 200 }) {
+  const h = [
+    ['date', new Date(nowSec * 1000).toUTCString()],
+    ['content-type', 'application/json'],
+    ['transfer-encoding', 'chunked'],
+    ['connection', 'keep-alive'],
+    ['server', 'cloudflare']
+  ]
+  if (withQuota) {
+    h.push(
+      ['x-codex-active-limit', 'imagegen_premium'],
+      ['x-codex-plan-type', 'plus'],
+      ['x-codex-primary-used-percent', String(usedPercent)],
+      ['x-codex-secondary-used-percent', '0'],
+      ['x-codex-primary-window-minutes', '1440'],
+      ['x-codex-primary-over-secondary-limit-percent', '0'],
+      ['x-codex-secondary-window-minutes', '0'],
+      ['x-codex-primary-reset-after-seconds', String(resetAt - nowSec)],
+      ['x-codex-secondary-reset-after-seconds', '0'],
+      ['x-codex-primary-reset-at', String(resetAt)],
+      ['x-codex-secondary-reset-at', ''],
+      ['x-codex-credits-has-credits', 'False'],
+      ['x-codex-credits-balance', ''],
+      ['x-codex-credits-unlimited', 'False']
+    )
+  }
+  h.push(
+    ['x-codex-imagegen-request-id', requestId],
+    ['cross-origin-opener-policy', 'same-origin-allow-popups'],
+    ['x-oai-request-id', requestId],
+    ['x-openai-proxy-wasm', 'v0.1'],
+    ['x-content-type-options', 'nosniff'],
+    ['set-cookie', '__cf_bm=<masked>'],
+    ['set-cookie', '_cfuvid=<masked>'],
+    ['set-cookie', 'oai-sc=<masked>'],
+    ['set-cookie', '__cflb=<masked>'],
+    ['referrer-policy', 'strict-origin-when-cross-origin'],
+    ['cf-cache-status', 'DYNAMIC'],
+    ['strict-transport-security', 'max-age=31536000; includeSubDomains; preload'],
+    ['content-encoding', 'gzip'],
+    ['cf-ray', `a691d7cd8d5f46f7-EWR`]
+  )
+  if (status !== 200) h.splice(1, 0, ['x-error-status', String(status)])
+  return h
+}
+
+const uuid = n => `${n.slice(0, 8)}-0139-423e-b440-f9e0d120c75b`
+
+function requestBody({ prompt, quality, aspect, background, inputs }) {
+  const body = { prompt, model: 'gpt-image-2', n: 1, quality, size: SIZES[aspect], background }
+  if (inputs.length) body.images = inputs.map(i => ({ image_url: `<${i.bytes} bytes, ${i.mime}>` }))
+  return body
+}
+
+// ---------------------------------------------------------------------------------------------
+// canned history: one of each kind, every record field used
+
+export function cannedState(now = new Date()) {
+  const nowSec = Math.floor(now.getTime() / 1000)
+  const resetAt = nowSec + 12 * 3600 + 9 * 60 + 30 // "resets in 12 h 9 min"
+  const files = new Map() // `${id}/${name}` -> { data_url, bytes }
+  const at = minsAgo => new Date(now.getTime() - minsAgo * 60_000)
+
+  const apple = pngDataUrl(320, 320, paints.apple(320))
+  const appleThumb = pngDataUrl(96, 96, paints.apple(96))
+  const fig = pngDataUrl(240, 360, paints.figure(240, 360))
+  const figThumb = pngDataUrl(64, 96, paints.figure(64, 96))
+  const in1 = pngDataUrl(160, 120, paints.tile(160, 120, 200))
+  const in2 = pngDataUrl(120, 160, paints.tile(120, 160, 30))
+
+  // 1. failed with no reply at all (timeout)
+  const d0 = at(185)
+  const r0 = {
+    id: runId(d0),
+    created_at: isoWithOffset(d0),
+    prompt: 'A lighthouse on a cliff at dusk, painterly.',
+    aspect: 'landscape',
+    quality: 'medium',
+    background: 'opaque',
+    requested_size: SIZES.landscape,
+    endpoint: 'images/generations',
+    inputs: [],
+    request_body: null,
+    state: 'failed',
+    http_status: null,
+    duration_s: 120.0,
+    reply_headers: [],
+    reply_json: null,
+    error: 'ReadTimeout: no reply from images/generations after 120 s',
+    request_id: null,
+    output: null,
+    reported: { size: null, quality: null, background: null, model: null },
+    quota: null
+  }
+  r0.request_body = requestBody(r0)
+
+  // 2. done edit with two inputs, portrait, transparent
+  const d1 = at(95)
+  const id1 = runId(d1)
+  const inputs1 = [
+    { file: 'input-1.png', bytes: in1.bytes, mime: 'image/png' },
+    { file: 'input-2.png', bytes: in2.bytes, mime: 'image/png' }
+  ]
+  files.set(`${id1}/input-1.png`, { data_url: in1.dataUrl, bytes: in1.bytes })
+  files.set(`${id1}/input-2.png`, { data_url: in2.dataUrl, bytes: in2.bytes })
+  files.set(`${id1}/output.png`, { data_url: fig.dataUrl, bytes: fig.bytes })
+  files.set(`${id1}/thumb.png`, { data_url: figThumb.dataUrl, bytes: figThumb.bytes })
+  const req1 = uuid('5f0e2a91')
+  const r1 = {
+    id: id1,
+    created_at: isoWithOffset(d1),
+    prompt: 'The character from the first image in the pose of the second, full body. Aspect ratio: 2:3, tall portrait (vertical) canvas.',
+    aspect: 'portrait',
+    quality: 'medium',
+    background: 'transparent',
+    requested_size: SIZES.portrait,
+    endpoint: 'images/edits',
+    inputs: inputs1,
+    request_body: null,
+    state: 'done',
+    http_status: 200,
+    duration_s: 24.5,
+    reply_headers: replyHeaders({ requestId: req1, usedPercent: 9, resetAt, nowSec }),
+    reply_json: {
+      created: nowSec - 95 * 60,
+      background: 'transparent',
+      data: [{ b64_json: `<base64 PNG, ${Math.round((fig.bytes * 4) / 3)} chars>`, generation_id: uuid('a1b2c3d4') }],
+      model: 'gpt-image-2-codex',
+      output_format: 'png',
+      quality: 'medium',
+      safety_identifier: null,
+      size: '1024x1536',
+      usage: { input_tokens: 812, input_tokens_details: { image_tokens: 776, text_tokens: 36 }, output_tokens: 1372, output_tokens_details: { image_tokens: 1372, text_tokens: 0 }, total_tokens: 2184 }
+    },
+    error: null,
+    request_id: req1,
+    output: { file: 'output.png', thumbnail: 'thumb.png', pixel_size: '1024x1536', bytes: fig.bytes },
+    reported: { size: '1024x1536', quality: 'medium', background: 'transparent', model: 'gpt-image-2-codex' },
+    quota: { limit: 'imagegen_premium', used_percent: 9, window_minutes: 1440, reset_at: resetAt }
+  }
+  r1.request_body = requestBody(r1)
+
+  // 3. done generation, square: the newest record with a quota
+  const d2 = at(40)
+  const id2 = runId(d2)
+  files.set(`${id2}/output.png`, { data_url: apple.dataUrl, bytes: apple.bytes })
+  files.set(`${id2}/thumb.png`, { data_url: appleThumb.dataUrl, bytes: appleThumb.bytes })
+  const req2 = 'ce503af1-3cd2-481f-824c-238c364312a9'
+  const r2 = {
+    id: id2,
+    created_at: isoWithOffset(d2),
+    prompt: 'A red apple on a plain white table, simple flat illustration. Aspect ratio: 1:1, square canvas.',
+    aspect: 'square',
+    quality: 'high',
+    background: 'opaque',
+    requested_size: SIZES.square,
+    endpoint: 'images/generations',
+    inputs: [],
+    request_body: null,
+    state: 'done',
+    http_status: 200,
+    duration_s: 11.9,
+    reply_headers: replyHeaders({ requestId: req2, usedPercent: 11, resetAt, nowSec }),
+    reply_json: {
+      created: nowSec - 40 * 60,
+      background: 'opaque',
+      data: [{ b64_json: `<base64 PNG, ${Math.round((apple.bytes * 4) / 3)} chars>`, generation_id: uuid('51b1c769') }],
+      model: 'gpt-image-2-codex',
+      output_format: 'png',
+      quality: 'low',
+      safety_identifier: null,
+      size: '1254x1254',
+      usage: { input_tokens: 31, input_tokens_details: { image_tokens: 0, text_tokens: 31 }, output_tokens: 343, output_tokens_details: { image_tokens: 343, text_tokens: 0 }, total_tokens: 374 }
+    },
+    error: null,
+    request_id: req2,
+    output: { file: 'output.png', thumbnail: 'thumb.png', pixel_size: '1254x1254', bytes: apple.bytes },
+    reported: { size: '1254x1254', quality: 'low', background: 'opaque', model: 'gpt-image-2-codex' },
+    quota: { limit: 'imagegen_premium', used_percent: 11, window_minutes: 1440, reset_at: resetAt }
+  }
+  r2.request_body = requestBody(r2)
+
+  // 4. failed with a reply (HTTP 400): newest record, no quota headers
+  const d3 = at(12)
+  const req3 = uuid('9d41c7e0')
+  const r3 = {
+    id: runId(d3),
+    created_at: isoWithOffset(d3),
+    prompt: 'A wide desert road at noon with a red car. Aspect ratio: 3:2, wide landscape (horizontal) canvas.',
+    aspect: 'landscape',
+    quality: 'high',
+    background: 'opaque',
+    requested_size: SIZES.landscape,
+    endpoint: 'images/generations',
+    inputs: [],
+    request_body: null,
+    state: 'failed',
+    http_status: 400,
+    duration_s: 3.2,
+    reply_headers: replyHeaders({ requestId: req3, nowSec, withQuota: false, status: 400 }).filter(([k]) => k !== 'x-error-status'),
+    reply_json: { error: { message: 'Your request was rejected by the safety system.', type: 'invalid_request_error', param: null, code: 'moderation_blocked' } },
+    error: 'HTTP 400: Your request was rejected by the safety system.',
+    request_id: req3,
+    output: null,
+    reported: { size: null, quality: null, background: null, model: null },
+    quota: null
+  }
+  r3.request_body = requestBody(r3)
+
+  const records = [r3, r2, r1, r0] // newest first
+  return { records, files, resetAt, nowSec, thumbs: { [id1]: figThumb.dataUrl, [id2]: appleThumb.dataUrl } }
+}
+
+export function historyItem(record, files) {
+  const thumb = record.output ? files.get(`${record.id}/${record.output.thumbnail}`) : null
+  return {
+    id: record.id,
+    created_at: record.created_at,
+    prompt: record.prompt,
+    aspect: record.aspect,
+    quality: record.quality,
+    background: record.background,
+    input_count: record.inputs.length,
+    state: record.state,
+    http_status: record.http_status,
+    pixel_size: record.output?.pixel_size ?? null,
+    reported_size: record.reported.size,
+    reported_quality: record.reported.quality,
+    thumbnail_data_url: thumb ? thumb.data_url : null
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// the fake backend
+
+const ASPECTS = ['square', 'portrait', 'landscape']
+const QUALITIES = ['low', 'medium', 'high']
+const BACKGROUNDS = ['opaque', 'transparent']
+const MIME_RE = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/
+
+export const CONTRACT_ROUTES = [
+  ['POST', /^\/runs$/],
+  ['GET', /^\/runs\/[^/]+$/],
+  ['GET', /^\/history$/],
+  ['GET', /^\/runs\/[^/]+\/files\/[^/]+$/],
+  ['GET', /^\/quota$/]
+]
+
+class HttpError extends Error {
+  constructor(status, body) {
+    super(`${status}: ${JSON.stringify(body)}`)
+    this.statusCode = status
+    this.body = body
+  }
+}
+
+// mode 'manual': a run stays `running` until release(id, 'done' | 'failed').
+// mode 'auto':   a run ends by itself after `autoMs` (done, or failed for a prompt containing "fail").
+export function createFakeBackend({ now = () => new Date(), mode = 'manual', autoMs = 2500, latencyMs = 0, startRunning = false } = {}) {
+  const state = cannedState(now())
+  const log = []
+  const offContract = []
+  let current = null // { id, started, body, endpoint, request_body }
+  const finished = new Map() // id -> record (for runs started here)
+  const listeners = new Set()
+  const emit = () => listeners.forEach(fn => fn())
+
+  if (startRunning) {
+    const d = now()
+    current = { id: runId(d), started: d, body: { prompt: 'A canned run in flight', aspect: 'square', quality: 'high', background: 'opaque', images: [] }, endpoint: 'images/generations' }
+  }
+
+  function finish(id, outcome = 'done') {
+    if (!current || current.id !== id) throw new Error(`fake backend: no running run ${id}`)
+    const { body, started, endpoint } = current
+    const end = now()
+    const nowSec = Math.floor(end.getTime() / 1000)
+    const inputs = (body.images || []).map((img, i) => {
+      const m = MIME_RE.exec(img.data_url)
+      const ext = m[1].split('/')[1].replace('jpeg', 'jpg')
+      const bytes = Math.floor((m[2].length * 3) / 4)
+      state.files.set(`${id}/input-${i + 1}.${ext}`, { data_url: img.data_url, bytes })
+      return { file: `input-${i + 1}.${ext}`, bytes, mime: m[1] }
+    })
+    const base = {
+      id,
+      created_at: isoWithOffset(started),
+      prompt: body.prompt,
+      aspect: body.aspect,
+      quality: body.quality,
+      background: body.background,
+      requested_size: SIZES[body.aspect],
+      endpoint,
+      inputs,
+      request_body: requestBody({ ...body, inputs }),
+      duration_s: Math.round(((end - started) / 1000) * 10) / 10
+    }
+    const requestId = uuid(id.slice(-8))
+    let record
+    if (outcome === 'done') {
+      const prev = state.records.find(r => r.quota)?.quota
+      const used = Math.min(100, (prev?.used_percent ?? 10) + 1)
+      const out = pngDataUrl(320, 320, paints.apple(320, true))
+      const thumb = pngDataUrl(96, 96, paints.apple(96, true))
+      state.files.set(`${id}/output.png`, { data_url: out.dataUrl, bytes: out.bytes })
+      state.files.set(`${id}/thumb.png`, { data_url: thumb.dataUrl, bytes: thumb.bytes })
+      record = {
+        ...base,
+        state: 'done',
+        http_status: 200,
+        reply_headers: replyHeaders({ requestId, usedPercent: used, resetAt: state.resetAt, nowSec }),
+        reply_json: {
+          created: nowSec,
+          background: body.background,
+          data: [{ b64_json: `<base64 PNG, ${Math.round((out.bytes * 4) / 3)} chars>`, generation_id: uuid('77aa88bb') }],
+          model: 'gpt-image-2-codex',
+          output_format: 'png',
+          quality: 'low',
+          safety_identifier: null,
+          size: '1254x1254',
+          usage: { input_tokens: 31, input_tokens_details: { image_tokens: 0, text_tokens: 31 }, output_tokens: 343, output_tokens_details: { image_tokens: 343, text_tokens: 0 }, total_tokens: 374 }
+        },
+        error: null,
+        request_id: requestId,
+        output: { file: 'output.png', thumbnail: 'thumb.png', pixel_size: '1254x1254', bytes: out.bytes },
+        reported: { size: '1254x1254', quality: 'low', background: body.background, model: 'gpt-image-2-codex' },
+        quota: { limit: 'imagegen_premium', used_percent: used, window_minutes: 1440, reset_at: state.resetAt }
+      }
+    } else {
+      record = {
+        ...base,
+        state: 'failed',
+        http_status: 400,
+        reply_headers: replyHeaders({ requestId, nowSec, withQuota: false }),
+        reply_json: { error: { message: 'Your request was rejected by the safety system.', type: 'invalid_request_error', param: null, code: 'moderation_blocked' } },
+        error: 'HTTP 400: Your request was rejected by the safety system.',
+        request_id: requestId,
+        output: null,
+        reported: { size: null, quality: null, background: null, model: null },
+        quota: null
+      }
+    }
+    state.records.unshift(record)
+    finished.set(id, record)
+    current = null
+    emit()
+    return record
+  }
+
+  function handle(method, path, body) {
+    if (method === 'POST' && path === '/runs') {
+      const b = body || {}
+      const bad = (msg) => {
+        throw new HttpError(400, { error: msg })
+      }
+      if (typeof b.prompt !== 'string' || !b.prompt.trim()) bad('prompt is required')
+      if (!ASPECTS.includes(b.aspect)) bad(`aspect must be one of ${ASPECTS.join(', ')}`)
+      if (!QUALITIES.includes(b.quality)) bad(`quality must be one of ${QUALITIES.join(', ')}`)
+      if (!BACKGROUNDS.includes(b.background)) bad(`background must be one of ${BACKGROUNDS.join(', ')}`)
+      const images = b.images ?? []
+      if (!Array.isArray(images)) bad('images must be a list')
+      if (images.length > 16) bad('at most 16 input images')
+      for (const img of images) {
+        if (!img || typeof img.name !== 'string' || typeof img.data_url !== 'string') bad('each image needs name and data_url')
+        const m = MIME_RE.exec(img.data_url)
+        if (!m) bad(`${img.name}: only PNG, JPEG, GIF or WebP data URLs`)
+        if ((m[2].length * 3) / 4 > 25 * 1024 * 1024) bad(`${img.name}: larger than 25 MB`)
+      }
+      if (current) throw new HttpError(409, { error: 'another run is going' })
+      const started = now()
+      const id = runId(started)
+      const endpoint = images.length ? 'images/edits' : 'images/generations'
+      const inputs = images.map(img => {
+        const m = MIME_RE.exec(img.data_url)
+        return { bytes: Math.floor((m[2].length * 3) / 4), mime: m[1] }
+      })
+      current = { id, started, body: { ...b, images }, endpoint }
+      if (mode === 'auto') {
+        const outcome = /fail/i.test(b.prompt) ? 'failed' : 'done'
+        setTimeout(() => current?.id === id && finish(id, outcome), autoMs)
+      }
+      emit()
+      return { id, started_at: isoWithOffset(started), endpoint, request_body: requestBody({ ...b, inputs }) }
+    }
+    let m
+    if (method === 'GET' && (m = /^\/runs\/([^/]+)$/.exec(path))) {
+      const id = decodeURIComponent(m[1])
+      if (current?.id === id) {
+        current.polls = (current.polls || 0) + 1
+        emit()
+        return { state: 'running' }
+      }
+      const record = finished.get(id) || state.records.find(r => r.id === id)
+      if (!record) throw new HttpError(404, { error: 'unknown run' })
+      return { state: record.state, record }
+    }
+    if (method === 'GET' && path === '/history') return state.records.map(r => historyItem(r, state.files))
+    if (method === 'GET' && (m = /^\/runs\/([^/]+)\/files\/([^/]+)$/.exec(path))) {
+      const id = decodeURIComponent(m[1])
+      const name = decodeURIComponent(m[2])
+      const file = state.files.get(`${id}/${name}`)
+      if (!file) throw new HttpError(404, { error: 'unknown file' })
+      return { data_url: file.data_url, path: `/root/.hermes/plugin-data/image-gen/runs/${id}/${name}`, name, bytes: file.bytes }
+    }
+    if (method === 'GET' && path === '/quota') {
+      const r = state.records.find(rec => rec.quota)
+      return r ? { ...r.quota, observed_at: r.created_at } : {}
+    }
+    offContract.push(`${method} ${path}`)
+    throw new HttpError(404, { detail: 'Not Found' })
+  }
+
+  // ctx.rest(path, { method, body })
+  async function rest(path, opts = {}) {
+    const method = String(opts.method || 'GET').toUpperCase()
+    const clean = String(path).split(/[?#]/)[0]
+    const entry = { t: Date.now(), method, path: String(path), ok: true }
+    log.push(entry)
+    if (latencyMs) await new Promise(r => setTimeout(r, latencyMs))
+    try {
+      const reply = handle(method, clean, typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body)
+      return JSON.parse(JSON.stringify(reply))
+    } catch (error) {
+      entry.ok = false
+      entry.status = error.statusCode
+      throw error
+    }
+  }
+
+  return {
+    rest,
+    log,
+    offContract,
+    state,
+    current: () => current && { id: current.id, polls: current.polls || 0, endpoint: current.endpoint },
+    release: (id, outcome) => finish(id ?? current?.id, outcome),
+    subscribe: fn => {
+      listeners.add(fn)
+      return () => listeners.delete(fn)
+    }
+  }
+}

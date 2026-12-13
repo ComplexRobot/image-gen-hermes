@@ -1,0 +1,24 @@
+{
+  "name": "image-gen-tests",
+  "private": true,
+  "description": "Node load test and headless-Chromium layout test for the image-gen desktop half. Install once from the repository root with: /root/.hermes/node/bin/npm ci --prefix tests",
+  "type": "module",
+  "scripts": {
+    "smoke": "node desktop_smoke/smoke.mjs",
+    "layout": "node layout/shoot.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "devDependencies": {
+    "@nanostores/react": "1.1.0",
+    "@tailwindcss/cli": "4.3.3",
+    "@vscode/codicons": "0.0.45",
+    "esbuild": "0.28.2",
+    "jsdom": "29.1.1",
+    "nanostores": "1.4.2",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "tailwindcss": "4.3.3"
+  }
+}

@@ -1,0 +1,569 @@
+// Browser entry of the layout test page. Bundled by shoot.mjs with esbuild together with the
+// plugin under test; `harness:surface` (the real SDK surface) and `harness:plugin` are virtual
+// modules the build provides, and the plugin's `@hermes/plugin-sdk` import resolves to a shim that
+// re-exports globalThis.__HERMES_PLUGIN_SDK__ under the real export names, as the app's loader does.
+//
+// The page draws a stand-in Hermes window (title bar with the plugin's title-bar tools, a session
+// sidebar, a tab strip and the main workspace zone), mounts the plugin's view where
+// host.openWorkspace (or a route page) puts it, and answers ctx.rest from the fake backend.
+// window.__harness exposes state and a probe that shoot.mjs drives over the DevTools protocol.
+//
+// URL parameters: theme=light, noWorkspace=1 (an app without host.openWorkspace), backend=auto.
+import * as React from 'react'
+import { createRoot } from 'react-dom/client'
+import { jsx, jsxs } from 'react/jsx-runtime'
+import { atom } from 'nanostores'
+import { useStore } from '@nanostores/react'
+import surface from 'harness:surface'
+import { buildNamespace, Codicon, createPluginI18n, setClipboardSink, Tip } from './sdk-standins.mjs'
+import { createFakeBackend } from './fake-backend.mjs'
+
+const params = new URLSearchParams(location.search)
+const PLUGIN_ID = 'image-gen'
+document.documentElement.classList.toggle('dark', params.get('theme') !== 'light')
+// The app's applyTheme() paints the active skin as inline root variables; shoot.mjs computed them.
+for (const [k, v] of Object.entries(surface.theme || {})) document.documentElement.style.setProperty(k, v)
+// fresh=1: start from empty plugin storage (the layout script omits it to test persistence).
+if (params.get('fresh') === '1') localStorage.clear()
+
+const H = (window.__harness = {
+  ready: false,
+  errors: [],
+  consoleErrors: [],
+  stubs: [],
+  notReal: [],
+  downloads: [],
+  toasts: [],
+  clipboard: [],
+  opened: [],
+  navigated: [],
+  contributions: []
+})
+window.addEventListener('error', e => H.errors.push(`error: ${e.message} at ${e.filename}:${e.lineno}`))
+window.addEventListener('unhandledrejection', e => H.errors.push(`unhandled rejection: ${e.reason?.stack || e.reason}`))
+const origError = console.error
+console.error = (...args) => {
+  H.consoleErrors.push(args.map(a => (a instanceof Error ? a.stack : String(a))).join(' ').slice(0, 600))
+  origError.apply(console, args)
+}
+setClipboardSink(text => H.clipboard.push(text))
+
+const backend = createFakeBackend({ mode: params.get('backend') === 'auto' ? 'auto' : 'manual' })
+H.backend = backend
+
+// ---------------------------------------------------------------------------------------------
+// host and ctx
+
+const $contribs = atom([])
+const $workspace = atom(null) // { id, title, render, onClose, n }
+const $route = atom(null)
+const $toasts = atom([])
+
+const toast = (message, kind = 'info') => {
+  H.toasts.push({ kind, message })
+  $toasts.set([...$toasts.get(), { kind, message, t: Date.now() }].slice(-3))
+}
+
+const hostImpl = {
+  state: Object.fromEntries(
+    ['activeSessionId', 'awaitingResponse', 'busy', 'busyBySession', 'connectionId', 'cwd', 'focusedSessionId', 'focusedSessionProfile', 'focusedStoredSessionId', 'focusedUsage', 'gateway', 'model', 'profile', 'gatewayProfile', 'viewport'].map(k => [
+      k,
+      atom(k === 'gateway' ? 'open' : k === 'viewport' ? { width: innerWidth, height: innerHeight, narrow: false } : k === 'busyBySession' ? {} : k.startsWith('busy') || k === 'awaitingResponse' ? false : null)
+    ])
+  ),
+  notify: n => toast(n?.message ?? String(n), n?.kind),
+  notifyError: (e, m) => toast(`${m || 'Error'}: ${e?.message || e}`, 'error'),
+  navigate: path => {
+    H.navigated.push(path)
+    $route.set(path)
+  },
+  paneVisibility: () => atom(true),
+  revealPane: () => {},
+  undismissPane: () => {},
+  onEvent: () => () => {},
+  request: async m => {
+    throw new Error(`host.request(${m}) is not available on the test page`)
+  },
+  getGateway: () => null
+}
+if (params.get('noWorkspace') !== '1') {
+  hostImpl.openWorkspace = (id, opts) => {
+    H.opened.push(id)
+    const prev = $workspace.get()
+    $workspace.set({ id, title: opts?.title ?? id, render: opts?.render, onClose: opts?.onClose, n: (prev?.n || 0) + 1 })
+    $route.set(null)
+    return () => {
+      if ($workspace.get()?.id === id) $workspace.set(null)
+      opts?.onClose?.()
+    }
+  }
+}
+const host = new Proxy(
+  {},
+  {
+    get(_, key) {
+      if (typeof key !== 'string') return undefined
+      if (key in hostImpl) return hostImpl[key]
+      if (key === 'openWorkspace') return undefined
+      if (surface.hostKeys.includes(key)) {
+        H.stubs.push(`host.${key}`)
+        return () => undefined
+      }
+      H.notReal.push(`host.${key}`)
+      return undefined
+    }
+  }
+)
+
+const ns = buildNamespace({
+  exportNames: surface.exportNames,
+  constants: surface.constants,
+  extra: {
+    host,
+    captureGatewayFileDownload: () => async (storedPath, suggestedName) => {
+      H.downloads.push({ storedPath, suggestedName })
+      toast(`Saved ${suggestedName || storedPath}`)
+    }
+  },
+  onStub: name => H.stubs.push(name)
+})
+globalThis.__HERMES_PLUGIN_SDK__ = ns
+
+const PREFIX = `hermes.plugin.${PLUGIN_ID}.`
+const disposers = []
+const track = fn => (disposers.push(fn), fn)
+const register = c => {
+  H.contributions.push({ id: c.id, area: c.area })
+  $contribs.set([...$contribs.get(), c])
+  return track(() => $contribs.set($contribs.get().filter(x => x !== c)))
+}
+const ctx = {
+  source: `plugin:${PLUGIN_ID}`,
+  register,
+  registerMany: cs => {
+    const ds = cs.map(register)
+    return () => ds.forEach(d => d())
+  },
+  registerSettingsPage: () => track(() => {}),
+  onDispose: fn => void track(fn),
+  onEvent: () => track(() => {}),
+  onRequest: () => track(() => {}),
+  setTimeout: (fn, ms) => {
+    const id = setTimeout(fn, ms)
+    return track(() => clearTimeout(id))
+  },
+  setInterval: (fn, ms) => {
+    const id = setInterval(fn, ms)
+    return track(() => clearInterval(id))
+  },
+  addEventListener: (target, type, listener, options) => {
+    target.addEventListener(type, listener, options)
+    return track(() => target.removeEventListener(type, listener, options))
+  },
+  rest: (path, opts) => backend.rest(path, opts),
+  socket: () => track(() => {}),
+  os: {
+    notify: () => {},
+    openExternal: async () => false,
+    revealPath: async () => false,
+    pickSavePath: async () => null,
+    pickOpenPath: async () => null,
+    writeClipboard: async text => (H.clipboard.push(text), true)
+  },
+  pet: { say: () => () => {}, clear: () => {}, visible: atom(false) },
+  runAction: id => ({ ok: false, error: `not on the test page: ${id}` }),
+  listActions: () => [],
+  preview: { executeJavaScript: async () => undefined },
+  // Same key layout as the app: localStorage under hermes.plugin.<id>.<key>, JSON values.
+  storage: {
+    get: (k, fallback) => {
+      const raw = localStorage.getItem(PREFIX + k)
+      if (raw === null) return fallback
+      try {
+        return JSON.parse(raw)
+      } catch {
+        return fallback
+      }
+    },
+    set: (k, v) => localStorage.setItem(PREFIX + k, JSON.stringify(v)),
+    remove: k => localStorage.removeItem(PREFIX + k)
+  },
+  files: new Proxy({}, { get: (_, k) => async () => ({ ok: false, error: `ctx.files.${String(k)} not on the test page` }) }),
+  i18n: createPluginI18n(PLUGIN_ID)
+}
+
+// ---------------------------------------------------------------------------------------------
+// the stand-in Hermes window
+
+class Boundary extends React.Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+  }
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+  componentDidCatch(error) {
+    H.errors.push(`render: ${error?.stack || error}`)
+  }
+  render() {
+    if (this.state.error) {
+      return jsx('div', { className: 'p-4 text-xs text-destructive', 'data-harness-error': '', children: `The view threw: ${this.state.error.message}` })
+    }
+    return this.props.children
+  }
+}
+
+const toolAreas = surface.titlebarToolAreas
+function Titlebar() {
+  const contribs = useStore($contribs)
+  const tools = contribs.filter(c => toolAreas.includes(c.area) && c.data)
+  return jsxs('div', {
+    className: 'flex h-9 shrink-0 items-center gap-2 border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-chrome) px-3',
+    'data-harness-titlebar': '',
+    children: [
+      jsxs('div', { className: 'flex gap-1.5', children: ['#ff5f57', '#febc2e', '#28c840'].map(c => jsx('span', { className: 'size-3 rounded-full', style: { background: c } }, c)) }),
+      jsx('div', { className: 'ml-3 text-xs font-medium text-(--ui-text-secondary)', children: 'Hermes' }),
+      jsx('div', { className: 'flex-1' }),
+      ...tools.map(c =>
+        jsx(
+          Tip,
+          {
+            label: c.data.label,
+            children: jsx('button', {
+              type: 'button',
+              'aria-label': c.data.label,
+              'data-harness-tool': c.data.id,
+              className: 'inline-grid size-7 place-items-center rounded-[4px] text-(--ui-text-secondary) hover:bg-(--ui-control-hover-background)',
+              onClick: () => c.data.onSelect?.(),
+              children: c.data.icon
+            })
+          },
+          c.id
+        )
+      ),
+      jsx('span', { className: 'inline-grid size-7 place-items-center text-(--ui-text-tertiary)', children: jsx(Codicon, { name: 'settings-gear' }) })
+    ]
+  })
+}
+
+function Sidebar() {
+  const rows = ['Character sheet ideas', 'Fix the cron job', 'Weekly summary', 'Image prompt drafts']
+  return jsxs('aside', {
+    className: 'flex w-56 shrink-0 flex-col gap-0.5 border-r border-(--ui-stroke-tertiary) bg-(--ui-bg-sidebar) p-2 text-xs',
+    children: [
+      jsx('div', { className: 'px-2 py-1 text-[0.6875rem] text-(--ui-text-tertiary)', children: 'Sessions' }),
+      ...rows.map((r, i) => jsx('div', { className: 'truncate rounded-[4px] px-2 py-1 text-(--ui-text-secondary)', children: r }, i))
+    ]
+  })
+}
+
+function Workspace() {
+  const ws = useStore($workspace)
+  const route = useStore($route)
+  const contribs = useStore($contribs)
+  const page = route ? contribs.find(c => c.area === surface.constants.ROUTES_AREA && c.data?.path === route) : null
+  const tab = (label, active, key) =>
+    jsx(
+      'div',
+      {
+        'data-harness-tab': label,
+        className: `flex h-full items-center gap-1.5 border-r border-(--ui-stroke-tertiary) px-3 text-xs ${active ? 'bg-(--ui-bg-editor) text-(--ui-text-primary)' : 'text-(--ui-text-tertiary)'}`,
+        children: label
+      },
+      key
+    )
+  const content = ws?.render ? ws.render() : page?.render ? page.render() : null
+  return jsxs('main', {
+    className: 'flex min-w-0 flex-1 flex-col',
+    children: [
+      jsxs('div', {
+        className: 'flex h-8 shrink-0 items-stretch border-b border-(--ui-stroke-tertiary) bg-(--ui-bg-chrome)',
+        children: [tab('Weekly summary', !content, 'chat'), ws ? tab(ws.title, true, 'ws') : page ? tab(`page ${route}`, true, 'page') : null]
+      }),
+      jsx('div', {
+        className: 'relative min-h-0 flex-1 bg-(--ui-bg-editor)',
+        'data-harness-workspace': '',
+        children: content
+          ? jsx(Boundary, { children: content }, ws ? `ws-${ws.id}` : `page-${route}`)
+          : jsx('div', { className: 'grid h-full place-items-center text-xs text-(--ui-text-tertiary)', children: 'chat session' })
+      })
+    ]
+  })
+}
+
+function Toasts() {
+  const toasts = useStore($toasts)
+  return jsx('div', {
+    className: 'pointer-events-none fixed bottom-3 right-3 z-[200] flex flex-col gap-1',
+    children: toasts.map((t, i) => jsx('div', { className: 'rounded-[4px] bg-popover px-3 py-1.5 text-xs shadow-md', children: t.message }, i))
+  })
+}
+
+function Shell() {
+  return jsxs('div', {
+    className: 'flex h-screen flex-col overflow-hidden bg-background text-foreground',
+    style: { fontFamily: 'var(--dt-font-sans)' },
+    children: [jsx(Titlebar, {}), jsxs('div', { className: 'flex min-h-0 flex-1', children: [jsx(Sidebar, {}), jsx(Workspace, {})] }), jsx(Toasts, {})]
+  })
+}
+
+// ---------------------------------------------------------------------------------------------
+// probe: finds sections and controls on the current page, fresh at every call
+
+const KEYS = [
+  ['api', /\bapi\b/i],
+  ['quota', /quota|limit/i],
+  ['history', /history/i],
+  ['prompt', /prompt/i],
+  ['output', /output|result|latest/i],
+  ['inputs', /input/i]
+]
+const classify = label => (label ? KEYS.find(([, re]) => re.test(label))?.[0] ?? null : null)
+const wsRoot = () => document.querySelector('[data-harness-workspace]')
+const inDialog = el => Boolean(el.closest('[role=dialog],[data-slot=dialog-overlay]'))
+const labelOf = el =>
+  el.getAttribute('data-tip') ||
+  el.getAttribute('aria-label') ||
+  el.getAttribute('title') ||
+  el.closest('[data-tooltip-root]')?.querySelector('[data-tooltip-content]')?.textContent ||
+  ''
+const iconish = el => (el.matches('.codicon,svg,[data-codicon]') || el.querySelector('.codicon,svg,[data-codicon]')) && (el.textContent || '').trim().length <= 2
+const rectOf = el => {
+  const r = el.getBoundingClientRect()
+  return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }
+}
+
+function findSections() {
+  const root = wsRoot()
+  if (!root) return { how: 'none', list: [] }
+  const explicit = [...root.querySelectorAll('[data-section]')].filter(el => !inDialog(el))
+  let list
+  let how
+  if (explicit.length >= 2) {
+    how = 'data-section'
+    list = explicit.map(el => ({ key: classify(el.getAttribute('data-section')) || el.getAttribute('data-section'), el, header: el.querySelector('header') || el.firstElementChild || el }))
+  } else {
+    how = 'tooltip labels'
+    const best = new Map()
+    for (const el of root.querySelectorAll('[data-tip],[aria-label],[title],[data-tooltip-trigger]')) {
+      if (inDialog(el) || !iconish(el)) continue
+      const label = labelOf(el)
+      const key = classify(label)
+      if (!key) continue
+      const prev = best.get(key)
+      if (!prev || label.length < prev.label.length) best.set(key, { key, label, header: el })
+    }
+    const headers = [...best.values()]
+    list = headers.map(h => {
+      let el = h.header
+      while (el.parentElement && el.parentElement !== root && !headers.some(o => o !== h && el.parentElement.contains(o.header))) el = el.parentElement
+      return { ...h, el }
+    })
+  }
+  const withRect = list.map(s => ({ ...s, rect: rectOf(s.el) }))
+  withRect.sort((a, b) => (Math.abs(a.rect.y - b.rect.y) > 8 ? a.rect.y - b.rect.y : a.rect.x - b.rect.x))
+  return { how, list: withRect }
+}
+const sectionEl = key => findSections().list.find(s => s.key === key)
+
+const RESIZE_CURSORS = /^(ns|ew|nwse|nesw|row|col|se|s|e|n|w|sw|ne|nw)-resize$/
+function ownEls(sec, selector) {
+  // elements inside this section and not inside a nested section
+  return [...sec.el.querySelectorAll(selector)].filter(el => !inDialog(el))
+}
+function firstMatch(sec, tests) {
+  for (const t of tests) {
+    const found = t()
+    if (found) return found
+  }
+  return null
+}
+const controls = {
+  collapse: sec =>
+    firstMatch(sec, [
+      () => ownEls(sec, '[data-ig="collapse"],[data-collapse]')[0],
+      () => ownEls(sec, 'button[aria-expanded],[role=button][aria-expanded]')[0],
+      () => ownEls(sec, 'button,[role=button]').find(b => /collapse|expand|fold|toggle|minimi[sz]e|hide|show/i.test(labelOf(b))),
+      () => ownEls(sec, '[data-disclosure]')[0]?.closest('button,[role=button]'),
+      () => (sec.header?.closest('button') || sec.header?.querySelector?.('button')) ?? null
+    ]),
+  drag: sec =>
+    firstMatch(sec, [
+      () => ownEls(sec, '[data-ig="drag"],[data-drag-handle]')[0],
+      () => ownEls(sec, '[draggable="true"]')[0],
+      () => ownEls(sec, 'button,[role=button],span,div').find(b => /\b(move|drag|reorder|grip)/i.test(labelOf(b))),
+      () => ownEls(sec, '.codicon-gripper,.codicon-grabber,.codicon-move')[0]
+    ]),
+  resize: sec =>
+    firstMatch(sec, [
+      () => ownEls(sec, '[data-ig="resize"],[data-resize-handle]')[0],
+      () => ownEls(sec, '[role=separator]')[0],
+      () => ownEls(sec, '*').find(el => RESIZE_CURSORS.test(getComputedStyle(el).cursor) && el.getBoundingClientRect().width > 0)
+    ])
+}
+
+function centerOf(el, opts = {}) {
+  if (opts.scroll !== false) el.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+  const r = el.getBoundingClientRect()
+  return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: Math.round(r.width), h: Math.round(r.height) }
+}
+const describe = el => (el ? `${el.tagName.toLowerCase()}${el.getAttribute('data-ig') ? `[data-ig=${el.getAttribute('data-ig')}]` : ''}${labelOf(el) ? ` "${labelOf(el).slice(0, 40)}"` : ''}` : null)
+
+function findGenerate() {
+  const root = wsRoot()
+  return (
+    root?.querySelector('[data-ig="generate"]') ||
+    [...(root?.querySelectorAll('button') || [])].find(b => !inDialog(b) && /generat/i.test(`${b.textContent} ${labelOf(b)}`))
+  )
+}
+
+H.probe = {
+  sections: () => {
+    const { how, list } = findSections()
+    return {
+      how,
+      list: list.map(s => ({
+        key: s.key,
+        rect: s.rect,
+        headerH: Math.round((s.header?.closest?.('header') || s.header).getBoundingClientRect().height),
+        collapsedAttr: s.el.getAttribute('data-collapsed'),
+        controls: Object.fromEntries(Object.keys(controls).map(k => [k, describe(controls[k](s))]))
+      }))
+    }
+  },
+  // Center of a control, scrolled into view first; null when it cannot be found.
+  point: (kind, key) => {
+    const sec = key ? sectionEl(key) : null
+    if (key && !sec) return null
+    if (kind in controls) {
+      const el = controls[kind](sec)
+      if (el) return { ...centerOf(el), how: describe(el) }
+      if (kind === 'resize' && getComputedStyle(sec.el).resize !== 'none') {
+        sec.el.scrollIntoView({ block: 'nearest' })
+        const r = sec.el.getBoundingClientRect()
+        return { x: Math.round(r.right - 4), y: Math.round(r.bottom - 4), how: 'CSS resize corner' }
+      }
+      if (kind === 'drag') {
+        // A spot on the header row that is not a button.
+        const head = sec.header?.closest?.('header') || sec.el.firstElementChild
+        const r = head.getBoundingClientRect()
+        for (let f = 0.5; f < 0.95; f += 0.1) {
+          const x = r.left + r.width * f
+          const y = r.top + r.height / 2
+          const hit = document.elementFromPoint(x, y)
+          if (hit && sec.el.contains(hit) && !hit.closest('button,a,input,textarea,select')) return { x: Math.round(x), y: Math.round(y), how: 'header row' }
+        }
+      }
+      return null
+    }
+    if (kind === 'section') return { ...centerOf(sec.el, { scroll: false }), rect: rectOf(sec.el) }
+    if (kind === 'textarea') {
+      const el = (sec || sectionEl('prompt'))?.el.querySelector('textarea')
+      return el ? centerOf(el) : null
+    }
+    if (kind === 'generate') {
+      const el = findGenerate()
+      return el ? { ...centerOf(el), disabled: el.disabled || el.getAttribute('aria-disabled') === 'true' } : null
+    }
+    if (kind === 'historyItem') {
+      const hist = sectionEl('history')
+      if (!hist) return null
+      const items = [...hist.el.querySelectorAll('[data-ig="history-item"],button,[role=button]')].filter(b => !inDialog(b) && b.querySelector('img'))
+      return items[0] ? centerOf(items[0]) : null
+    }
+    return null
+  },
+  fileInput: () => {
+    const inputs = sectionEl('inputs')
+    return (inputs?.el || wsRoot())?.querySelector('input[type=file]') || null
+  },
+  dropTarget: () => {
+    const inputs = sectionEl('inputs')
+    return inputs?.el.querySelector('[data-ig="input-drop"]') || inputs?.el.querySelector('input[type=file]')?.parentElement || null
+  },
+  generateInfo: () => {
+    const el = findGenerate()
+    return el ? { text: el.textContent.trim(), disabled: el.disabled || el.getAttribute('aria-disabled') === 'true' } : null
+  },
+  sectionText: key => sectionEl(key)?.el.innerText ?? null,
+  images: key => {
+    const sec = sectionEl(key)
+    if (!sec) return null
+    return [...sec.el.querySelectorAll('img')].map(img => ({ src: img.src.slice(0, 30), complete: img.complete && img.naturalWidth > 0, rect: rectOf(img) }))
+  },
+  ring: () => {
+    const sec = sectionEl('quota')
+    if (!sec) return null
+    return { circles: sec.el.querySelectorAll('svg circle').length, text: sec.el.innerText.trim(), rect: rectOf(sec.el) }
+  },
+  dialog: () => {
+    const d = document.querySelector('[role=dialog]')
+    if (!d) return null
+    // Content wider than the dialog: the widest descendant's overflow past the dialog's right edge.
+    const right = d.getBoundingClientRect().right
+    let overflowX = 0
+    for (const el of d.querySelectorAll('*')) overflowX = Math.max(overflowX, Math.round(el.getBoundingClientRect().right - right))
+    return { text: d.innerText.slice(0, 20000), imgs: [...d.querySelectorAll('img')].filter(i => i.complete && i.naturalWidth > 0).length, rect: rectOf(d), overflowX }
+  },
+  scroller: () => {
+    // The scroll box that holds the view, if its content is taller than the box.
+    const root = wsRoot()
+    const boxes = [root, ...root.querySelectorAll('*')].filter(
+      el => !inDialog(el) && el.clientHeight >= root.clientHeight * 0.5 && el.scrollHeight > el.clientHeight + 4 && /(auto|scroll)/.test(getComputedStyle(el).overflowY)
+    )
+    const box = boxes[0]
+    return box ? { scrollTop: box.scrollTop, scrollHeight: box.scrollHeight, clientHeight: box.clientHeight } : null
+  },
+  // Back to the top of the view's own scroll box; inner boxes (a log) keep their position.
+  scrollTop: () => {
+    const root = wsRoot()
+    for (const el of [root, ...root.querySelectorAll('*')]) {
+      if (el.scrollTop && !inDialog(el) && el.clientHeight >= root.clientHeight * 0.5) el.scrollTop = 0
+    }
+  }
+}
+
+H.openViaTitlebar = () => {
+  const tool = $contribs.get().find(c => toolAreas.includes(c.area) && c.data?.onSelect)
+  if (!tool) throw new Error('no title-bar tool registered')
+  tool.data.onSelect()
+}
+H.openViaPalette = () => {
+  const cmd = $contribs.get().find(c => c.area === surface.constants.PALETTE_AREA && c.data?.run)
+  if (!cmd) throw new Error('no palette command registered')
+  cmd.data.run()
+}
+H.workspace = () => {
+  const ws = $workspace.get()
+  return ws ? { id: ws.id, title: ws.title, n: ws.n } : $route.get() ? { route: $route.get() } : null
+}
+// Fallback when the view has no file input: drop files on the empty input tile, as a user would.
+H.dropFiles = async files => {
+  const target = H.probe.dropTarget()
+  if (!target) return 'no drop target'
+  const dt = new DataTransfer()
+  for (const f of files) {
+    const blob = await (await fetch(f.dataUrl)).blob()
+    dt.items.add(new File([blob], f.name, { type: blob.type }))
+  }
+  for (const type of ['dragenter', 'dragover', 'drop']) target.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }))
+  return 'dropped'
+}
+
+// ---------------------------------------------------------------------------------------------
+
+createRoot(document.getElementById('root')).render(jsx(Shell, {}))
+;(async () => {
+  try {
+    // Imported only now, after the SDK namespace is installed, as the app's loader does.
+    const { default: plugin } = await import('harness:plugin')
+    if (!plugin || typeof plugin.register !== 'function') throw new Error('the plugin has no valid default HermesPlugin export')
+    H.pluginId = plugin.id
+    plugin.register(ctx)
+    H.ready = true
+  } catch (e) {
+    H.errors.push(`load: ${e?.stack || e}`)
+    H.ready = 'failed'
+  }
+})()
