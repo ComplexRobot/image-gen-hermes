@@ -1,0 +1,16 @@
+name: image-gen
+label: Image Gen
+kind: standalone
+version: 0.1.0
+description: >
+  Image Gen tab for Hermes Desktop. Generates images with gpt-image-2 on the user's
+  ChatGPT plan through the Codex images endpoint that Hermes's image_generate tool
+  uses, with the token from Hermes's Codex sign-in, and shows every reply header and
+  the whole JSON reply. Keeps each run (record, output, thumbnail and input copies)
+  under <HERMES_HOME>/plugin-data/image-gen/runs. Network calls go only to the Codex
+  images endpoint when the user presses Generate. No tools, hooks or telemetry; the
+  backend lives in dashboard/plugin_api.py and the UI in desktop/plugin.js.
+license: MIT
+tags: [desktop, image, codex, gpt-image-2]
+provides_tools: []
+provides_hooks: []
