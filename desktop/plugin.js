@@ -6,7 +6,7 @@
 // palette command open the tab (or the page) and front it when it is already open.
 //
 // Every route, field and value comes from the plan's "Constraints, Shared contract":
-//   POST /runs, GET /runs/{id}, GET /history, GET /runs/{id}/files/{name}, GET /quota
+//   POST /runs, GET /runs/{id}, GET /history?limit=&before=, GET /runs/{id}/files/{name}, GET /quota
 // under /api/plugins/image-gen, reached with ctx.rest. Images arrive as data URLs from the backend,
 // downloads go through captureGatewayFileDownload() with the stored path on the backend.
 //
@@ -66,6 +66,7 @@ const POLL_GIVE_UP_MS = 15 * 60 * 1000
 const POST_TIMEOUT_MS = 120000
 const READ_TIMEOUT_MS = 30000
 const MAX_LOG_ENTRIES = 3000
+const HISTORY_PAGE = 20
 
 const MAX_INPUTS = 16
 const MAX_INPUT_BYTES = 25 * 1024 * 1024
@@ -152,11 +153,11 @@ const S = {
   log: createStore([]),
   latest: createStore({}),
   quota: createStore({ loaded: false, value: {} }),
-  history: createStore({ loaded: false, loading: false, items: [], error: null }),
+  history: createStore({ loaded: false, loading: false, loadingMore: false, items: [], nextBefore: null, error: null, moreError: null }),
   detail: createStore(null)
 }
 
-const runtime = { ctx: null, cancelPoll: null, closeTab: null, routeRegistered: false, keySeq: 0, latestTried: false }
+const runtime = { ctx: null, cancelPoll: null, closeTab: null, routeRegistered: false, keySeq: 0, latestTried: false, historySeq: 0 }
 
 function resetState() {
   S.layout.set(defaultLayout())
@@ -167,7 +168,7 @@ function resetState() {
   S.log.set([])
   S.latest.set({})
   S.quota.set({ loaded: false, value: {} })
-  S.history.set({ loaded: false, loading: false, items: [], error: null })
+  S.history.set({ loaded: false, loading: false, loadingMore: false, items: [], nextBefore: null, error: null, moreError: null })
   S.detail.set(null)
   runtime.latestTried = false
 }
@@ -309,6 +310,15 @@ function errorInfo(error) {
   }
 
   return { status, text: text || 'unknown error' }
+}
+
+// The backend's record.error starts with `HTTP <status>: ` when a reply came. Where the status is
+// already shown, drop that prefix so it shows once.
+function errorWithoutStatus(error, status) {
+  const text = String(error ?? '')
+  const match = /^HTTP (\d{3}):\s*/.exec(text)
+
+  return match && status !== null && Number(match[1]) === status ? text.slice(match[0].length) : text
 }
 
 function notify(kind, message) {
@@ -539,40 +549,124 @@ async function refreshQuota() {
   }
 }
 
+// GET /history?limit=&before= answers { items, next_before }: one page of history items, newest
+// first, and the id to pass as `before` for the next older page, or null when none is left.
+function historyPage(reply) {
+  if (!reply || typeof reply !== 'object' || !Array.isArray(reply.items)) {
+    throw new Error('The backend sent no history page')
+  }
+
+  const next = reply.next_before
+
+  return { items: reply.items.filter(i => i && typeof i.id === 'string'), nextBefore: typeof next === 'string' && next ? next : null }
+}
+
+// The newest page. Called when the tab opens, after each run and by the refresh button, so the
+// list goes back to the newest page each time; a Show more still on its way is dropped.
 async function refreshHistory() {
-  S.history.set(prev => ({ ...prev, loading: true }))
+  const seq = ++runtime.historySeq
+
+  S.history.set(prev => ({ ...prev, loading: true, loadingMore: false, moreError: null }))
 
   try {
-    const reply = await rest('/history', { timeoutMs: READ_TIMEOUT_MS })
-    const items = Array.isArray(reply) ? reply : Array.isArray(reply?.items) ? reply.items : []
+    const page = historyPage(await rest(`/history?limit=${HISTORY_PAGE}`, { timeoutMs: READ_TIMEOUT_MS }))
 
-    S.history.set({ loaded: true, loading: false, items: items.filter(i => i && typeof i.id === 'string'), error: null })
+    if (seq !== runtime.historySeq) {
+      return
+    }
+
+    S.history.set({ loaded: true, loading: false, loadingMore: false, items: page.items, nextBefore: page.nextBefore, error: null, moreError: null })
     showNewestIfEmpty()
   } catch (error) {
-    S.history.set(prev => ({ ...prev, loaded: true, loading: false, error: errorInfo(error).text }))
+    if (seq === runtime.historySeq) {
+      S.history.set(prev => ({ ...prev, loaded: true, loading: false, error: errorInfo(error).text }))
+    }
   }
 }
 
-// The output section shows the newest image. Before any run in this session that is the newest saved
-// run that finished.
-function showNewestIfEmpty() {
-  if (runtime.latestTried || S.latest.get().id || S.run.get().phase !== 'idle') {
+// Show more: the next older page, appended under the list.
+async function loadMoreHistory() {
+  const { nextBefore, loading, loadingMore } = S.history.get()
+
+  if (!nextBefore || loading || loadingMore) {
     return
   }
 
-  const newest = S.history.get().items.find(item => item.state === 'done')
+  const seq = runtime.historySeq
 
-  if (newest) {
+  S.history.set(prev => ({ ...prev, loadingMore: true, moreError: null }))
+
+  try {
+    const page = historyPage(await rest(`/history?limit=${HISTORY_PAGE}&before=${enc(nextBefore)}`, { timeoutMs: READ_TIMEOUT_MS }))
+
+    if (seq !== runtime.historySeq) {
+      return
+    }
+
+    S.history.set(prev => {
+      const seen = new Set(prev.items.map(item => item.id))
+
+      return { ...prev, loadingMore: false, items: [...prev.items, ...page.items.filter(item => !seen.has(item.id))], nextBefore: page.nextBefore }
+    })
+  } catch (error) {
+    if (seq === runtime.historySeq) {
+      S.history.set(prev => ({ ...prev, loadingMore: false, moreError: errorInfo(error).text }))
+    }
+  }
+}
+
+// The output section shows the newest run. Before any run in this session that is the newest saved
+// run: its image when it finished, its failure when it failed.
+function showNewestIfEmpty() {
+  const latest = S.latest.get()
+
+  if (runtime.latestTried || latest.id || latest.failure || S.run.get().phase !== 'idle') {
+    return
+  }
+
+  const newest = S.history.get().items[0]
+
+  if (newest?.state === 'done') {
     runtime.latestTried = true
     void loadLatest(newest.id, 'output.png', {
       pixelSize: sizeText(newest.pixel_size) ?? sizeText(newest.reported_size),
       quality: newest.reported_quality
     })
+  } else if (newest?.state === 'failed') {
+    runtime.latestTried = true
+    void loadNewestFailure(newest)
   }
 }
 
+// A history item has the status but not the error text; the run's record has both.
+async function loadNewestFailure(item) {
+  const status = finiteOrNull(item.http_status)
+  let error = null
+
+  try {
+    const reply = await rest(`/runs/${enc(item.id)}`, { timeoutMs: READ_TIMEOUT_MS })
+
+    error = reply?.record?.error ?? null
+  } catch {
+    // The status alone still says the run failed.
+  }
+
+  const latest = S.latest.get()
+
+  if (latest.id || latest.failure || S.run.get().phase !== 'idle') {
+    return
+  }
+
+  showFailure(item.id, status, error ? errorWithoutStatus(error, status) : null)
+}
+
+// After a failed or refused run the output section shows the failure instead of the last image.
+function showFailure(id, status, text) {
+  S.latest.set({ id: id ?? null, failure: { status: Number.isInteger(status) ? status : null, text: text || 'The run failed.' } })
+}
+
 async function loadLatest(id, file, meta = {}) {
-  S.latest.set(prev => ({ ...prev, loadingId: id, error: null }))
+  S.latest.set(prev => ({ ...prev, failure: null, loadingId: id, error: null }))
 
   // Captured right before the REST read, so the save action keeps the backend that answered it.
   const download = captureDownload()
@@ -644,6 +738,7 @@ async function generate() {
     const info = errorInfo(error)
 
     log(`${clock(Date.now())}  refused: ${info.status ? `HTTP ${info.status}, ` : ''}${info.text}`)
+    showFailure(null, info.status, info.text)
     S.run.set({ phase: 'idle' })
 
     return
@@ -651,6 +746,7 @@ async function generate() {
 
   if (!reply || typeof reply.id !== 'string') {
     log(`${clock(Date.now())}  refused: the backend sent no run id`)
+    showFailure(null, null, 'The backend sent no run id.')
     S.run.set({ phase: 'idle' })
 
     return
@@ -694,6 +790,7 @@ function giveUp(run) {
   }
 
   log(`${clock(Date.now())}  stopped waiting after ${POLL_GIVE_UP_MS / 60000} min; the history lists the run once it ends`)
+  showFailure(run.id, null, `Stopped waiting after ${POLL_GIVE_UP_MS / 60000} min. The history lists the run once it ends.`)
   endRun(run.id, 'failed')
   void refreshHistory()
 
@@ -720,6 +817,7 @@ async function poll(id, failures) {
 
     if (info.status === 404) {
       log(`${clock(Date.now())}  failed: HTTP 404, the backend does not know run ${id}`)
+      showFailure(id, 404, `The backend does not know run ${id}.`)
       endRun(id, 'failed')
 
       return
@@ -778,7 +876,12 @@ function finishRun(id, record) {
   log(record.reply_json === null || record.reply_json === undefined ? 'no JSON reply' : prettyJson(record.reply_json))
 
   if (!done) {
-    log(`${t}  failed: ${statusText}, ${record.error ?? 'no error text'}`)
+    // record.error starts with `HTTP <status>: ` when a reply came; the line names the status once.
+    // The history's detail view keeps the full text.
+    const text = record.error ? errorWithoutStatus(record.error, status) : null
+
+    log(`${t}  failed: ${statusText}, ${text ?? 'no error text'}`)
+    showFailure(id, status, text)
   }
 
   endRun(id, done ? 'done' : 'failed')
@@ -1143,6 +1246,11 @@ function InputsSection() {
 function OutputActions() {
   const latest = useStore(S.latest)
 
+  // A failure has no image to save.
+  if (latest.failure) {
+    return null
+  }
+
   return jsx(IconButton, {
     icon: 'cloud-download',
     label: 'Download',
@@ -1158,6 +1266,23 @@ function OutputSection() {
   const busy = run.phase === 'posting' || run.phase === 'running'
   const summary = [latest.pixelSize, latest.quality ? `quality ${latest.quality}` : null, bytesText(latest.bytes)].filter(Boolean).join(' · ')
 
+  if (latest.failure && !busy) {
+    return jsx('div', {
+      className: 'ig-output',
+      'data-ig': 'output',
+      children: jsxs('div', {
+        className: 'ig-failure',
+        role: 'status',
+        'data-ig': 'output-failure',
+        children: [
+          jsx('span', { className: 'ig-failure-icon', children: jsx(Icon, { name: 'error' }) }, 'i'),
+          latest.failure.status !== null ? jsx('div', { className: 'ig-failure-status', children: `HTTP ${latest.failure.status}` }, 's') : null,
+          jsx('div', { className: 'ig-failure-text', children: latest.failure.text }, 't')
+        ]
+      })
+    })
+  }
+
   if (!latest.dataUrl) {
     return jsx('div', {
       className: 'ig-output',
@@ -1166,7 +1291,7 @@ function OutputSection() {
         className: 'ig-empty',
         children: busy
           ? [jsx(GlyphSpinner, { ariaLabel: 'Generating' }, 's'), jsx('span', { children: 'Generating' }, 't')]
-          : [jsx(Icon, { name: 'file-media' }, 'i'), jsx('span', { children: latest.error ?? 'No image yet' }, 't')]
+          : [jsx(Icon, { name: 'file-media' }, 'i'), jsx('span', { children: latest.error ?? (latest.loadingId ? 'Loading the image' : 'No image yet') }, 't')]
       })
     })
   }
@@ -1390,28 +1515,57 @@ function HistorySection() {
     })
   }
 
-  return jsx('div', {
+  return jsxs('div', {
     className: 'ig-hist',
-    children: history.items.map(item =>
-      jsxs(
-        'button',
-        {
-          type: 'button',
-          className: cx('ig-hist-row', item.state !== 'done' && 'is-failed'),
-          'data-ig': 'history-item',
-          'data-run-id': item.id,
-          title: item.prompt,
-          onClick: () => void openDetail(item.id),
-          children: [
-            item.thumbnail_data_url
-              ? jsx('img', { className: 'ig-hist-thumb', src: item.thumbnail_data_url, alt: '', draggable: false })
-              : jsx('span', { className: 'ig-hist-thumb ig-hist-thumb-empty', children: jsx(Icon, { name: 'warning' }) }),
-            jsx('span', { className: 'ig-hist-text', children: historySummary(item) })
-          ]
-        },
-        item.id
-      )
-    )
+    children: [
+      ...history.items.map(item =>
+        jsxs(
+          'button',
+          {
+            type: 'button',
+            className: cx('ig-hist-row', item.state !== 'done' && 'is-failed'),
+            'data-ig': 'history-item',
+            'data-run-id': item.id,
+            title: item.prompt,
+            onClick: () => void openDetail(item.id),
+            children: [
+              item.thumbnail_data_url
+                ? jsx('img', { className: 'ig-hist-thumb', src: item.thumbnail_data_url, alt: '', draggable: false })
+                : jsx('span', { className: 'ig-hist-thumb ig-hist-thumb-empty', children: jsx(Icon, { name: 'warning' }) }),
+              jsx('span', { className: 'ig-hist-text', children: historySummary(item) })
+            ]
+          },
+          item.id
+        )
+      ),
+      // Older runs exist: the next page loads under the list.
+      history.nextBefore
+        ? jsxs(
+            'div',
+            {
+              className: 'ig-hist-more',
+              children: [
+                jsx(
+                  Button,
+                  {
+                    type: 'button',
+                    variant: 'ghost',
+                    size: 'sm',
+                    'data-ig': 'history-more',
+                    disabled: history.loading || history.loadingMore,
+                    onClick: () => void loadMoreHistory(),
+                    children: 'Show more'
+                  },
+                  'b'
+                ),
+                history.loadingMore ? jsx(GlyphSpinner, { ariaLabel: 'Loading older runs' }, 's') : null,
+                history.moreError ? jsx('span', { className: 'ig-empty', children: history.moreError }, 'e') : null
+              ]
+            },
+            'more'
+          )
+        : null
+    ]
   })
 }
 
@@ -2013,6 +2167,10 @@ const CSS = `
 .ig-output.is-busy img{opacity:.45}
 .ig-output-busy{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:var(--ui-text-secondary)}
 .ig-empty{display:flex;align-items:center;gap:6px;color:var(--ui-text-tertiary);font-size:12px}
+.ig-failure{display:flex;flex-direction:column;align-items:center;gap:6px;max-width:100%;padding:12px;box-sizing:border-box;text-align:center;overflow-wrap:anywhere}
+.ig-failure-icon{display:inline-flex;font-size:22px;color:var(--dt-destructive,var(--ui-text-secondary))}
+.ig-failure-status{font-size:15px;font-weight:600;font-variant-numeric:tabular-nums;color:var(--dt-destructive,var(--ui-text-primary))}
+.ig-failure-text{font-size:12px;color:var(--ui-text-secondary);user-select:text}
 .ig-log-wrap{flex:1 1 0;min-height:80px;display:flex}
 .ig-body:not(.has-height) .ig-log-wrap{flex:none;height:240px}
 .ig-log{flex:1 1 auto;min-height:0;user-select:text}
@@ -2030,6 +2188,7 @@ const CSS = `
 .ig-hist-thumb-empty{display:flex;align-items:center;justify-content:center;color:var(--ui-text-tertiary)}
 .ig-hist-text{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--ui-text-secondary)}
 .ig-hist-row.is-failed .ig-hist-text{color:var(--ui-text-tertiary)}
+.ig-hist-more{display:flex;align-items:center;justify-content:center;gap:6px;padding:6px 0 2px;color:var(--ui-text-tertiary)}
 .ig-detail-title{font-size:13px;font-weight:600;font-family:var(--font-mono)}
 .ig-detail{min-width:0;display:flex;flex-direction:column;gap:12px;color:var(--ui-text-primary);font-size:12px}
 .ig-detail-top{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start}

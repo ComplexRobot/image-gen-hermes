@@ -33,3 +33,11 @@ What it checks:
   view renders in jsdom against the fake backend calling only the contract routes.
 - With `host.openWorkspace` absent, both open a page registered in `ROUTES_AREA` at `/image-gen`,
   and that page renders.
+- The view, mounted in jsdom and driven by its own buttons: the history asks for
+  `/history?limit=20`, shows 20 runs and a Show more button that asks for the next 20 with
+  `before` and goes away on the last page, and goes back to the newest page after a run; on
+  opening, the output section shows the newest saved run, which failed; a failed run names its
+  HTTP status once in the API output and shows its failure in the output section with no image and
+  no download button, and the next good run shows its image again; a resumed run that the backend
+  answers with a saved failed record (the dashboard restarted) and a run it does not know (404)
+  both end as failed runs.

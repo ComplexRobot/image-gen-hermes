@@ -8,7 +8,8 @@
 // host.openWorkspace (or a route page) puts it, and answers ctx.rest from the fake backend.
 // window.__harness exposes state and a probe that shoot.mjs drives over the DevTools protocol.
 //
-// URL parameters: theme=light, noWorkspace=1 (an app without host.openWorkspace), backend=auto.
+// URL parameters: theme=light, noWorkspace=1 (an app without host.openWorkspace), backend=auto,
+// newestDone=1 (the newest saved run is a done one rather than the canned failed one).
 import * as React from 'react'
 import { createRoot } from 'react-dom/client'
 import { jsx, jsxs } from 'react/jsx-runtime'
@@ -48,7 +49,7 @@ console.error = (...args) => {
 }
 setClipboardSink(text => H.clipboard.push(text))
 
-const backend = createFakeBackend({ mode: params.get('backend') === 'auto' ? 'auto' : 'manual' })
+const backend = createFakeBackend({ mode: params.get('backend') === 'auto' ? 'auto' : 'manual', newestDone: params.get('newestDone') === '1' })
 H.backend = backend
 
 // ---------------------------------------------------------------------------------------------
@@ -643,6 +644,31 @@ H.probe = {
     const area = document.querySelector('[data-harness-settings-area]')
     const sw = area?.querySelector('[role=switch]')
     return sw ? { ...centerOf(sw, { scroll: false }), checked: sw.getAttribute('aria-checked'), label: sw.getAttribute('aria-label') } : null
+  },
+  // The history list: run ids in order, and the Show more button under it (center, scrolled into
+  // view inside the section) or null.
+  history: () => {
+    const sec = sectionEl('history')
+    if (!sec) return null
+    const ids = [...sec.el.querySelectorAll('[data-ig="history-item"]')].map(b => b.getAttribute('data-run-id'))
+    const more = sec.el.querySelector('[data-ig="history-more"]')
+    return {
+      ids,
+      more: more ? { ...centerOf(more), text: more.textContent.trim(), disabled: more.disabled, rect: rectOf(more) } : null,
+      rect: rectOf(sec.el)
+    }
+  },
+  // The output section: its text, loaded images, the failure block and the download button.
+  output: () => {
+    const sec = sectionEl('output')
+    if (!sec) return null
+    const failure = sec.el.querySelector('[data-ig="output-failure"]')
+    return {
+      text: sec.el.querySelector('.ig-body')?.innerText ?? '',
+      imgs: [...sec.el.querySelectorAll('img')].filter(i => i.complete && i.naturalWidth > 0).length,
+      failure: failure ? { text: failure.innerText, color: getComputedStyle(failure).color, rect: rectOf(failure) } : null,
+      download: Boolean(sec.el.querySelector('[data-ig="output-download"]'))
+    }
   }
 }
 

@@ -536,6 +536,169 @@ async function renderInDom(name, renderFn, backend) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// 6. pass C: the view against the fake backend, mounted and driven in jsdom: the history's pages
+//    and Show more button, the newest saved run shown on opening, a failed run, a run the dashboard
+//    lost to a restart and a run the backend does not know.
+
+const waitUntil = async (what, fn, ms = 4000) => {
+  const end = Date.now() + ms
+  let last
+  while (Date.now() < end) {
+    try {
+      last = fn()
+      if (last) return last
+    } catch {}
+    await settle(25)
+  }
+  return null
+}
+
+// Register the plugin with a fresh ctx and storage, open the tab and keep the view mounted.
+const passCBackends = []
+async function mountView(backend, storage = {}) {
+  passCBackends.push(backend)
+  const h = makeHost({ withWorkspace: true })
+  hostImpl = h.impl
+  hostAbsent = new Set()
+  const ctx = makeCtx(backend)
+  for (const [k, v] of Object.entries(storage)) ctx.store[k] = JSON.stringify(v)
+  plugin.register(ctx.api)
+  ctx.contributions.find(c => surface.titlebarToolAreas.includes(c.area))?.data?.onSelect?.()
+  const opened = h.opened.find(o => !o.closed)
+  const errors = []
+  const container = document.createElement('div')
+  document.body.appendChild(container)
+  const root = createRoot(container, { onUncaughtError: e => errors.push(String(e?.stack || e)), onCaughtError: e => errors.push(String(e?.stack || e)) })
+  root.render(opened.opts.render())
+  const q = sel => container.querySelector(sel)
+  const view = {
+    ctx,
+    errors,
+    q,
+    historyIds: () => [...container.querySelectorAll('[data-ig="history-item"]')].map(b => b.getAttribute('data-run-id')),
+    more: () => q('[data-ig="history-more"]'),
+    apiText: () => q('[data-ig="api-log"]')?.textContent ?? '',
+    output: () => {
+      const sec = q('[data-section="output"]')
+      return { text: sec?.querySelector('.ig-body')?.textContent ?? '', imgs: sec?.querySelectorAll('img').length ?? 0, download: Boolean(sec?.querySelector('[data-ig="output-download"]')) }
+    },
+    historyCalls: () => ctx.restLog.filter(r => r.startsWith('GET /history')).map(r => r.slice(4)),
+    async type(text) {
+      const ta = q('[data-ig="prompt"]')
+      Object.getOwnPropertyDescriptor(w.HTMLTextAreaElement.prototype, 'value').set.call(ta, text)
+      ta.dispatchEvent(new w.Event('input', { bubbles: true }))
+      await settle(30)
+    },
+    unmount() {
+      root.unmount()
+      container.remove()
+      for (const fn of ctx.disposers) {
+        try {
+          fn()
+        } catch {}
+      }
+    }
+  }
+  return view
+}
+
+const failedLine = text => text.split('\n').filter(l => /\bfailed: /.test(l)).pop() || ''
+
+// C1. history pages, Show more, back to the newest page after a run
+{
+  const backend = createFakeBackend({ mode: 'auto', autoMs: 80 })
+  const total = backend.state.records.length
+  const v = await mountView(backend)
+  await waitUntil('the history list', () => v.historyIds().length > 0)
+  const first = v.historyIds()
+  check(
+    'history: the first page asks for /history?limit=20 and lists the newest 20 runs',
+    v.historyCalls().length > 0 && v.historyCalls().every(c => c === '/history?limit=20') && first.join() === backend.state.records.slice(0, 20).map(r => r.id).join(),
+    `requests ${JSON.stringify(v.historyCalls())}, ${first.length} of ${total} runs listed`
+  )
+  check('history: a Show more button sits under the list while older runs exist', v.more()?.textContent.trim() === 'Show more', v.more() ? JSON.stringify(v.more().textContent) : 'no button')
+  v.more()?.click()
+  await waitUntil('every run listed', () => v.historyIds().length === total && !v.more())
+  const all = v.historyIds()
+  check(
+    'history: Show more asks for the next 20 before the oldest listed run and appends them',
+    v.historyCalls().at(-1) === `/history?limit=20&before=${encodeURIComponent(first[19] ?? '')}` && all.join() === backend.state.records.map(r => r.id).join(),
+    `last request ${JSON.stringify(v.historyCalls().at(-1))}, ${all.length} of ${total} runs listed`
+  )
+  check('history: the Show more button goes away when no older run is left', all.length === total && !v.more(), v.more() ? 'still shown' : `${all.length} listed`)
+  const callsBefore = v.historyCalls().length
+  await v.type('A blue kite over a beach')
+  v.q('[data-ig="generate"]')?.click()
+  await waitUntil('the run to end and the history to reload', () => /done: /.test(v.apiText()) && v.historyCalls().length > callsBefore && v.historyIds().length === 20 && v.more())
+  const after = v.historyIds()
+  check(
+    'history: after a run ends the list goes back to the newest page',
+    v.historyCalls().slice(callsBefore).every(c => c === '/history?limit=20') && after.length === 20 && after[0] === backend.state.records[0].id && Boolean(v.more()),
+    `requests after the run ${JSON.stringify(v.historyCalls().slice(callsBefore))}, ${after.length} listed, newest ${after[0] === backend.state.records[0].id ? 'is the new run' : after[0]}`
+  )
+  check('history: the view renders without errors', v.errors.length === 0, v.errors[0]?.split('\n')[0] ?? '')
+  v.unmount()
+}
+
+// C2. the newest saved run failed: the output section shows its failure on opening; a failed run
+//     names its status once in the API output and shows its failure in the output section
+{
+  const backend = createFakeBackend({ mode: 'auto', autoMs: 80 })
+  const v = await mountView(backend)
+  const shown = await waitUntil('the newest run in the output section', () => /HTTP 400/.test(v.output().text) && /rejected/.test(v.output().text))
+  const o = v.output()
+  check('output: on opening it shows the newest saved run, a failure, with no image and no download button', shown && o.imgs === 0 && !o.download, `text ${JSON.stringify(o.text)}, ${o.imgs} images, download ${o.download ? 'shown' : 'absent'}`)
+  await v.type('A green apple on a plate')
+  v.q('[data-ig="generate"]')?.click()
+  await waitUntil('the good run in the output section', () => /done: /.test(v.apiText()) && v.output().imgs > 0)
+  await settle(50)
+  const og = v.output()
+  check('output: the next good run shows its image and download button again', og.imgs > 0 && og.download && !/HTTP 400/.test(og.text), `text ${JSON.stringify(og.text)}, ${og.imgs} images, download ${og.download ? 'shown' : 'absent'}`)
+  await v.type('Please fail this one')
+  v.q('[data-ig="generate"]')?.click()
+  await waitUntil('the failed line', () => failedLine(v.apiText()))
+  await settle(50)
+  const line = failedLine(v.apiText())
+  check('API output: a failed run names its HTTP status once', /failed: HTTP 400, Your request was rejected/.test(line) && (line.match(/HTTP 400/g) || []).length === 1, JSON.stringify(line))
+  const o2 = v.output()
+  check('output: after a failed run it shows the status and error text, with no image and no download button', /HTTP 400/.test(o2.text) && /rejected/.test(o2.text) && o2.imgs === 0 && !o2.download, `text ${JSON.stringify(o2.text)}, ${o2.imgs} images, download ${o2.download ? 'shown' : 'absent'}`)
+  v.unmount()
+}
+
+// C3. a run that was going when the dashboard restarted: GET /runs/{id} answers its saved failed record
+{
+  const backend = createFakeBackend({ mode: 'manual', interrupted: true })
+  const id = backend.state.interruptedId
+  const v = await mountView(backend, { pendingRun: { id, startedAt: Date.now() - 120000, endpoint: 'images/generations', requestBody: { prompt: 'A paper boat', size: '1024x1024', quality: 'high', background: 'opaque' }, inputCount: 0 } })
+  await waitUntil('the failed line', () => failedLine(v.apiText()), 5000)
+  await settle(50)
+  const line = failedLine(v.apiText())
+  const o = v.output()
+  check('restarted dashboard: the resumed run shows as failed with the saved error', /failed: no reply, The dashboard stopped before the run ended\./.test(line), JSON.stringify(line))
+  check('restarted dashboard: the output section shows the saved error', /The dashboard stopped before the run ended/.test(o.text) && o.imgs === 0 && !o.download, `text ${JSON.stringify(o.text)}`)
+  check('restarted dashboard: the pending run is cleared from storage', !('pendingRun' in v.ctx.store), Object.keys(v.ctx.store).join(', '))
+  v.unmount()
+}
+
+// C4. a run id the backend does not know: 404
+{
+  const backend = createFakeBackend({ mode: 'manual' })
+  const id = '20261212-000000-deadbeef'
+  const v = await mountView(backend, { pendingRun: { id, startedAt: Date.now() - 5000, endpoint: 'images/generations', requestBody: {}, inputCount: 0 } })
+  await waitUntil('the failed line', () => failedLine(v.apiText()), 5000)
+  await settle(50)
+  const line = failedLine(v.apiText())
+  const o = v.output()
+  check('unknown run: 404 ends it as failed', line.includes(`failed: HTTP 404, the backend does not know run ${id}`), JSON.stringify(line))
+  check('unknown run: the output section shows HTTP 404', /HTTP 404/.test(o.text) && o.imgs === 0 && !o.download, `text ${JSON.stringify(o.text)}`)
+  v.unmount()
+}
+{
+  const off = passCBackends.flatMap(b => b.offContract)
+  check('pass C calls only contract routes and parameters', off.length === 0, [...new Set(off)].join(', '))
+}
+
+// ---------------------------------------------------------------------------------------------
 
 check('no uncaught errors or unhandled rejections', uncaught.length === 0, uncaught[0]?.split('\n').slice(0, 2).join(' | ') || '')
 if (unmodelled.size) warnings.push(`SDK parts the plugin used that this test only stubs: ${[...unmodelled].join(', ')}`)

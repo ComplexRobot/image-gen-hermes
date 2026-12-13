@@ -376,8 +376,79 @@ export function cannedState(now = new Date()) {
   }
   r3.request_body = requestBody(r3)
 
-  const records = [r3, r2, r1, r0] // newest first
+  // 5. older done runs, one an hour before the lighthouse, so the history has more than one page
+  //    of GET /history (20 items) and a Show more button.
+  const older = []
+  for (let i = 0; i < OLDER_RUNS; i++) {
+    const d = at(185 + 60 * (i + 1))
+    const id = runId(d)
+    const hue = (i * 37) % 360
+    const out = pngDataUrl(96, 96, paints.tile(96, 96, hue))
+    const thumb = pngDataUrl(48, 48, paints.tile(48, 48, hue))
+    files.set(`${id}/output.png`, { data_url: out.dataUrl, bytes: out.bytes })
+    files.set(`${id}/thumb.png`, { data_url: thumb.dataUrl, bytes: thumb.bytes })
+    const requestId = uuid(id.slice(-8))
+    const r = {
+      id,
+      created_at: isoWithOffset(d),
+      prompt: `Pattern study ${OLDER_RUNS - i}: diagonal stripes, flat colours.`,
+      aspect: 'square',
+      quality: 'low',
+      background: 'opaque',
+      requested_size: SIZES.square,
+      endpoint: 'images/generations',
+      inputs: [],
+      request_body: null,
+      state: 'done',
+      http_status: 200,
+      duration_s: 9.4,
+      reply_headers: replyHeaders({ requestId, usedPercent: 5, resetAt, nowSec }),
+      reply_json: { created: Math.floor(d.getTime() / 1000), background: 'opaque', data: [{ b64_json: `<base64 PNG, ${Math.round((out.bytes * 4) / 3)} chars>` }], model: 'gpt-image-2-codex', output_format: 'png', quality: 'low', size: '1024x1024' },
+      error: null,
+      request_id: requestId,
+      output: { file: 'output.png', thumbnail: 'thumb.png', pixel_size: '1024x1024', bytes: out.bytes },
+      reported: { size: '1024x1024', quality: 'low', background: 'opaque', model: 'gpt-image-2-codex' },
+      quota: { limit: 'imagegen_premium', used_percent: 5, window_minutes: 1440, reset_at: resetAt }
+    }
+    r.request_body = requestBody(r)
+    older.push(r)
+  }
+
+  const records = [r3, r2, r1, r0, ...older] // newest first
   return { records, files, resetAt, nowSec, thumbs: { [id1]: figThumb.dataUrl, [id2]: appleThumb.dataUrl } }
+}
+
+// The number of older canned runs: with the four above the history holds 24 runs, a first page of
+// 20 and a second of 4.
+export const OLDER_RUNS = 20
+
+// The saved record of a run that was going when the dashboard restarted: GET /runs/{id} answers it
+// as failed with no reply, and the history lists it.
+export function interruptedRecord(d) {
+  const r = {
+    id: runId(d),
+    created_at: isoWithOffset(d),
+    prompt: 'A paper boat on a puddle after rain.',
+    aspect: 'square',
+    quality: 'high',
+    background: 'opaque',
+    requested_size: SIZES.square,
+    endpoint: 'images/generations',
+    inputs: [],
+    request_body: null,
+    state: 'failed',
+    http_status: null,
+    duration_s: null,
+    reply_headers: [],
+    reply_json: null,
+    error: 'The dashboard stopped before the run ended.',
+    request_id: null,
+    output: null,
+    reported: { size: null, quality: null, background: null, model: null },
+    quota: null
+  }
+  r.request_body = requestBody(r)
+  return r
 }
 
 export function historyItem(record, files) {
@@ -425,8 +496,17 @@ class HttpError extends Error {
 
 // mode 'manual': a run stays `running` until release(id, 'done' | 'failed').
 // mode 'auto':   a run ends by itself after `autoMs` (done, or failed for a prompt containing "fail").
-export function createFakeBackend({ now = () => new Date(), mode = 'manual', autoMs = 2500, latencyMs = 0, startRunning = false } = {}) {
+// newestDone: leave out the newest canned run (a failed one), so the newest saved run is done.
+// interrupted: add the saved failed record of a run the dashboard lost to a restart, as the newest
+//   run; its id is `state.interruptedId`.
+export function createFakeBackend({ now = () => new Date(), mode = 'manual', autoMs = 2500, latencyMs = 0, startRunning = false, newestDone = false, interrupted = false } = {}) {
   const state = cannedState(now())
+  if (newestDone) state.records.splice(state.records.findIndex(r => r.state === 'failed'), 1)
+  if (interrupted) {
+    const r = interruptedRecord(new Date(now().getTime() - 2 * 60_000))
+    state.records.unshift(r)
+    state.interruptedId = r.id
+  }
   const log = []
   const offContract = []
   let current = null // { id, started, body, endpoint, request_body }
@@ -516,7 +596,10 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
     return record
   }
 
-  function handle(method, path, body) {
+  function handle(method, path, body, query = new URLSearchParams()) {
+    // Only GET /history takes query parameters, and only limit and before.
+    const extra = [...query.keys()].filter(k => !(method === 'GET' && path === '/history' && (k === 'limit' || k === 'before')))
+    if (extra.length) offContract.push(`${method} ${path}?${extra.join('&')}`)
     if (method === 'POST' && path === '/runs') {
       const b = body || {}
       const bad = (msg) => {
@@ -563,7 +646,16 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
       if (!record) throw new HttpError(404, { error: 'unknown run' })
       return { state: record.state, record }
     }
-    if (method === 'GET' && path === '/history') return state.records.map(r => historyItem(r, state.files))
+    if (method === 'GET' && path === '/history') {
+      // limit 1..100 (default 20), before: a run id, only older runs. Reply { items, next_before }.
+      const limitText = query.get('limit')
+      const limit = limitText === null ? 20 : Number(limitText)
+      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new HttpError(400, { error: 'limit must be a whole number from 1 to 100' })
+      const before = query.get('before')
+      const older = before === null ? state.records : state.records.filter(r => r.id < before)
+      const page = older.slice(0, limit)
+      return { items: page.map(r => historyItem(r, state.files)), next_before: older.length > page.length && page.length ? page[page.length - 1].id : null }
+    }
     if (method === 'GET' && (m = /^\/runs\/([^/]+)\/files\/([^/]+)$/.exec(path))) {
       const id = decodeURIComponent(m[1])
       const name = decodeURIComponent(m[2])
@@ -582,12 +674,12 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
   // ctx.rest(path, { method, body })
   async function rest(path, opts = {}) {
     const method = String(opts.method || 'GET').toUpperCase()
-    const clean = String(path).split(/[?#]/)[0]
+    const [clean, search = ''] = String(path).split('#')[0].split('?')
     const entry = { t: Date.now(), method, path: String(path), ok: true }
     log.push(entry)
     if (latencyMs) await new Promise(r => setTimeout(r, latencyMs))
     try {
-      const reply = handle(method, clean, typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body)
+      const reply = handle(method, clean, typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body, new URLSearchParams(search))
       return JSON.parse(JSON.stringify(reply))
     } catch (error) {
       entry.ok = false

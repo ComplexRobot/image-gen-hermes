@@ -675,6 +675,53 @@ function scenarios(ctx) {
         await page.waitFor('HTTP 400 and the error in the API output', `/400/.test(${P("sectionText('api')")} || '') && /rejected/.test(${P("sectionText('api')")} || '') && !window.__harness.backend.current()`, 8000)
         await settle(page)
         notes.push('the second run failed with HTTP 400 and the fake backend error text')
+        // The failed line names the status once: the record's error starts with "HTTP 400: " too.
+        const api = (await page.evaluate(P("sectionText('api')"))) || ''
+        const line = api.split('\n').filter(l => /\bfailed: /.test(l)).pop() || ''
+        notes.push(`failed line: ${J(line)}`)
+        const statusCount = (line.match(/HTTP 400/g) || []).length
+        // The output section shows the failure, not the last good image, and offers no download.
+        const out = await page
+          .waitFor('the output section to show the failure', `(() => { const o = ${P('output()')}; return o && /HTTP 400/.test(o.text) && /rejected/.test(o.text) && o.imgs === 0 && !o.download && o })()`, 3000)
+          .catch(() => null)
+        const now = out || (await page.evaluate(P('output()')))
+        notes.push(`output section: text ${J(now?.text)}, ${now?.imgs} images, download button ${now?.download ? 'shown' : 'absent'}${now?.failure ? `, failure colour ${now.failure.color}` : ''}`)
+        const problems = []
+        if (!/failed: HTTP 400, Your request was rejected/.test(line) || statusCount !== 1) problems.push(`the failed line should name HTTP 400 once, it names it ${statusCount} times`)
+        if (!out) problems.push('the output section does not show the failure with its status and error text, without an image and a download button')
+        if (problems.length) throw new Error(problems.join('; '))
+      }
+    },
+    {
+      name: 'run-good-after-failure',
+      needs: 'run-failed',
+      async run(page, notes) {
+        const gen = await page.waitFor('Generate to be enabled', `(() => { const p = ${P("point('generate')")}; return p && !p.disabled && p })()`, 3000)
+        await page.click(gen)
+        await page.waitFor('the third run to start', `window.__harness.backend.current()`, 4000)
+        await page.evaluate('window.__harness.backend.release(null, "done")')
+        const out = await page.waitFor(
+          'the new image back in the output section with its download button',
+          `(() => { const o = ${P('output()')}; return !window.__harness.backend.current() && o && o.imgs >= 1 && !o.failure && o.download && !/HTTP 400/.test(o.text) && o })()`,
+          8000
+        )
+        await settle(page)
+        notes.push(`output section after a good run: ${out.imgs} image, download button shown, no failure`)
+      }
+    },
+    {
+      name: 'newest-failed-on-open',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        const newest = await page.evaluate('window.__harness.backend.state.records[0]')
+        notes.push(`newest saved run ${newest.id}: ${newest.state}, HTTP ${newest.http_status}, ${J(newest.error)}`)
+        const out = await page
+          .waitFor('the output section to show the newest run, a failure', `(() => { const o = ${P('output()')}; return o && /HTTP 400/.test(o.text) && /rejected/.test(o.text) && o.imgs === 0 && !o.download && o })()`, 5000)
+          .catch(() => null)
+        const now = out || (await page.evaluate(P('output()')))
+        notes.push(`output section on opening: text ${J(now?.text)}, ${now?.imgs} images, download button ${now?.download ? 'shown' : 'absent'}`)
+        if (!out) throw new Error('on opening, the output section does not show the newest run, which failed')
       }
     },
     {
@@ -708,6 +755,59 @@ function scenarios(ctx) {
         if (d.overflowX > 4 || d.overflowLeft > 4) {
           throw new Error(`content reaches past the dialog's edges: ${d.overflowX}px right, ${d.overflowLeft}px left; widest: ${d.offenders.map(o => `${o.el} +${Math.max(o.right, o.left)}px`).join(', ')}`)
         }
+      }
+    },
+    {
+      name: 'history-first-page',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        const total = await page.evaluate('window.__harness.backend.state.records.length')
+        const h = await page.waitFor('the history list', `(() => { const h = ${P('history()')}; return h && h.ids.length > 0 && h })()`, 5000)
+        const calls = await page.evaluate(`window.__harness.backend.log.filter(e => e.path.startsWith('/history')).map(e => e.path)`)
+        const want = await page.evaluate('window.__harness.backend.state.records.slice(0, 20).map(r => r.id)')
+        notes.push(`the backend holds ${total} runs; history requests ${J(calls)}; the list shows ${h.ids.length}; Show more ${h.more ? `${J(h.more.text)} at ${h.more.rect.x},${h.more.rect.y}` : 'absent'}`)
+        const problems = []
+        if (!calls.length || calls.some(c => c !== '/history?limit=20')) problems.push(`the first page should be requested as /history?limit=20, the view asked ${J(calls)}`)
+        if (h.ids.join() !== want.join()) problems.push(`the list should show the newest 20 runs in order, it shows ${h.ids.length}`)
+        if (!h.more || h.more.text !== 'Show more') problems.push('no Show more button under the list')
+        if (problems.length) throw new Error(problems.join('; '))
+        ctx.historyFirstPage = h.ids
+        const sec = await page.evaluate(P("point('section', 'history')"))
+        return { clip: { x: Math.max(0, sec.rect.x - 10), y: Math.max(0, sec.rect.y - 10), width: sec.rect.w + 20, height: sec.rect.h + 20, scale: 1.5 } }
+      }
+    },
+    {
+      name: 'history-more-loaded',
+      needs: 'history-first-page',
+      async run(page, notes) {
+        if (!ctx.historyFirstPage) throw new Error('the history-first-page scenario did not finish')
+        const total = await page.evaluate('window.__harness.backend.state.records.length')
+        const h0 = await page.evaluate(P('history()'))
+        await page.click(h0.more)
+        const h = await page.waitFor('every run listed and the Show more button gone', `(() => { const h = ${P('history()')}; return h && h.ids.length === ${total} && !h.more && h })()`, 5000)
+        const calls = await page.evaluate(`window.__harness.backend.log.filter(e => e.path.startsWith('/history')).map(e => e.path)`)
+        const want = await page.evaluate('window.__harness.backend.state.records.map(r => r.id)')
+        notes.push(`clicked Show more: history requests ${J(calls)}; the list shows ${h.ids.length} of ${total}; Show more ${h.more ? 'still shown' : 'gone'}`)
+        if (calls[calls.length - 1] !== `/history?limit=20&before=${encodeURIComponent(ctx.historyFirstPage[19])}`) throw new Error(`Show more should ask for /history?limit=20&before=<the 20th id>, it asked ${J(calls[calls.length - 1])}`)
+        if (h.ids.join() !== want.join()) throw new Error('the appended list is not every run, newest first')
+        await page.evaluate(`(() => { const b = document.querySelector('[data-section="history"] .ig-body'); if (b) b.scrollTop = b.scrollHeight })()`)
+        const sec = await page.evaluate(P("point('section', 'history')"))
+        return { clip: { x: Math.max(0, sec.rect.x - 10), y: Math.max(0, sec.rect.y - 10), width: sec.rect.w + 20, height: sec.rect.h + 20, scale: 1.5 } }
+      }
+    },
+    {
+      name: 'history-refresh-newest',
+      needs: 'history-more-loaded',
+      async run(page, notes) {
+        const before = await page.evaluate(`window.__harness.backend.log.length`)
+        const btn = await page.evaluate(P(`inHead('history', 'history-refresh')`))
+        if (!btn) throw new Error('no refresh button on the history bar')
+        await page.click(btn)
+        const h = await page.waitFor('the newest page again with its Show more button', `(() => { const h = ${P('history()')}; return h && h.ids.length === 20 && h.more && h })()`, 5000)
+        const calls = await page.evaluate(`window.__harness.backend.log.slice(${before}).filter(e => e.path.startsWith('/history')).map(e => e.path)`)
+        notes.push(`clicked the history refresh: requests ${J(calls)}; the list shows ${h.ids.length}, Show more ${h.more ? 'shown' : 'absent'}`)
+        if (calls.join() !== '/history?limit=20') throw new Error(`the refresh should ask for /history?limit=20 only, it asked ${J(calls)}`)
       }
     },
     {
@@ -751,7 +851,9 @@ function scenarios(ctx) {
     {
       name: 'hover-cluster',
       async run(page, notes) {
-        await load(page, url)
+        // The newest saved run is a done one here, so the output section has an image and its
+        // download button in the cluster.
+        await load(page, url, { query: '&newestDone=1' })
         await openView(page, notes)
         await viewReady(page)
         await hideBars(page)
