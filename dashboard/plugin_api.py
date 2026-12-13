@@ -35,6 +35,7 @@ import secrets
 import tempfile
 import threading
 import time
+import unicodedata
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -54,7 +55,25 @@ router = APIRouter()
 
 PLUGIN_ID = "image-gen"
 MODEL = "gpt-image-2"
-SIZES = {"square": "1024x1024", "portrait": "1024x1536", "landscape": "1536x1024"}
+# The shape is a ratio id, W:H. The endpoint takes the ratio from the prompt and ignores the size field,
+# so the size sent is one of three, picked by orientation. The first round's names stay as aliases.
+SQUARE_SIZE, LANDSCAPE_SIZE, PORTRAIT_SIZE = "1024x1024", "1536x1024", "1024x1536"
+RATIOS = ("1:1", "5:4", "4:5", "4:3", "3:4", "3:2", "2:3", "16:10", "16:9", "9:16", "2:1", "1:2",
+          "21:9", "3:1", "1:3")
+
+
+def _orientation_size(ratio: str) -> str:
+    width, height = (int(part) for part in ratio.split(":"))
+    if width == height:
+        return SQUARE_SIZE
+    return LANDSCAPE_SIZE if width > height else PORTRAIT_SIZE
+
+
+SIZES = {**{ratio: _orientation_size(ratio) for ratio in RATIOS},
+         "square": SQUARE_SIZE, "portrait": PORTRAIT_SIZE, "landscape": LANDSCAPE_SIZE}
+ASPECT_ERROR = ("aspect must be one of the ratios " + ", ".join(RATIOS)
+                + " (square, portrait and landscape are still accepted)")
+MAX_INPUT_NAME_CHARS = 255
 QUALITIES = ("low", "medium", "high")
 BACKGROUNDS = ("opaque", "transparent")
 MAX_IMAGES = 16
@@ -312,6 +331,11 @@ def _decode_input(index: int, item: Any) -> tuple[str, bytes, str]:
     return name, raw, mime
 
 
+def _clean_input_name(name: str) -> str:
+    """The tab's original file name as sent, without control characters and cut to 255 characters."""
+    return "".join(ch for ch in name if unicodedata.category(ch) != "Cc")[:MAX_INPUT_NAME_CHARS]
+
+
 def _parse_run_body(body: Any) -> dict:
     if not isinstance(body, dict):
         raise BadInput("The body must be a JSON object")
@@ -319,8 +343,8 @@ def _parse_run_body(body: Any) -> dict:
     if not isinstance(prompt, str) or not prompt.strip():
         raise BadInput("prompt must be non-empty text")
     aspect = body.get("aspect")
-    if aspect not in SIZES:
-        raise BadInput("aspect must be square, portrait or landscape")
+    if not isinstance(aspect, str) or aspect not in SIZES:
+        raise BadInput(ASPECT_ERROR)
     quality = body.get("quality")
     if quality not in QUALITIES:
         raise BadInput("quality must be low, medium or high")
@@ -605,10 +629,14 @@ def start_run(body: Any = Body(default=None)):
                 continue
         held.name_run(run_id)
         inputs = []
-        for index, (_name, raw, mime) in enumerate(parsed["images"], start=1):
+        for index, (name, raw, mime) in enumerate(parsed["images"], start=1):
             file_name = f"input-{index}.{EXTENSIONS[mime]}"
             (folder / file_name).write_bytes(raw)
-            inputs.append({"file": file_name, "bytes": len(raw), "mime": mime})
+            entry = {"file": file_name, "bytes": len(raw), "mime": mime}
+            original = _clean_input_name(name)
+            if original:
+                entry["name"] = original
+            inputs.append(entry)
         created_at = now.isoformat(timespec="seconds")
         record = {
             "id": run_id,

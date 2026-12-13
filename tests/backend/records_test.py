@@ -9,8 +9,8 @@ from datetime import datetime
 
 import httpx
 
-from _support import (FAKE_TOKEN, BackendCase, FakeCodex, data_url, png_bytes, reply_headers,
-                      success_json)
+from _support import (FAKE_TOKEN, PREFIX, BackendCase, FakeCodex, data_url, png_bytes, reply_headers,
+                      success_json, write_record)
 
 RECORD_FIELDS = ["id", "created_at", "prompt", "aspect", "quality", "background", "requested_size",
                  "endpoint", "inputs", "request_body", "state", "http_status", "duration_s",
@@ -45,7 +45,8 @@ class DoneRunTest(BackendCase):
                          ("apple", "landscape", "medium", "opaque"))
         self.assertEqual(r["requested_size"], "1536x1024")
         self.assertEqual(r["endpoint"], "images/edits")
-        self.assertEqual(r["inputs"], [{"file": "input-1.png", "bytes": len(self.in_png), "mime": "image/png"}])
+        self.assertEqual(r["inputs"], [{"file": "input-1.png", "bytes": len(self.in_png), "mime": "image/png",
+                                        "name": "ref.png"}])
         self.assertEqual(r["request_body"], {
             "prompt": "apple", "model": "gpt-image-2", "n": 1, "quality": "medium", "size": "1536x1024",
             "background": "opaque", "images": [{"image_url": f"<{len(self.in_png)} bytes, image/png>"}]})
@@ -94,6 +95,44 @@ class DoneRunTest(BackendCase):
         self.assertNotIn(FAKE_TOKEN, text)
         self.assertNotIn("Bearer", text)
         self.assertNotIn("authorization", text.lower())
+
+
+class InputNameTest(BackendCase):
+
+    def test_name_is_cleaned_and_cut(self):
+        png = png_bytes(8, 8)
+        long_name = "\x00a\tb\nc\x1f\x7f\x85 " + "é" * 300 + ".png"
+        names = [long_name, "Holiday photo (1).PNG", "", "\x01\x02\t", None, 7]
+        images = [{"name": n, "data_url": data_url(png)} for n in names]
+        data = self.run_to_end(images=images)
+        self.assertEqual(data["state"], "done", data)
+        inputs = data["record"]["inputs"]
+        self.assertEqual([i["file"] for i in inputs], [f"input-{n}.png" for n in range(1, 7)])
+        cleaned = "abc " + "é" * 300 + ".png"
+        self.assertEqual(inputs[0]["name"], cleaned[:255])
+        self.assertEqual(len(inputs[0]["name"]), 255)
+        self.assertEqual(inputs[1]["name"], "Holiday photo (1).PNG")
+        for entry in inputs[2:]:  # empty, all control characters, or not text: no name field
+            self.assertEqual(sorted(entry), ["bytes", "file", "mime"])
+        folder = self.runs_dir / data["record"]["id"]
+        self.assertEqual(json.loads((folder / "record.json").read_text(encoding="utf-8"))["inputs"], inputs)
+        self.assertEqual(sorted(p.name for p in folder.iterdir() if p.name.startswith("input-")),
+                         [f"input-{n}.png" for n in range(1, 7)])
+
+    def test_request_body_shows_no_names(self):
+        png = png_bytes(8, 8)
+        data = self.run_to_end(images=[{"name": "secret-name.png", "data_url": data_url(png)}])
+        self.assertEqual(data["record"]["request_body"]["images"], [{"image_url": f"<{len(png)} bytes, image/png>"}])
+        self.assertEqual(self.fake.requests[0]["json"]["images"][0], {"image_url": data_url(png)})
+
+    def test_older_record_without_names_is_untouched(self):
+        old = write_record(self.runs_dir, "20261201-101010-0123abcd", endpoint="images/edits",
+                           inputs=[{"file": "input-1.png", "bytes": 3, "mime": "image/png"}])
+        reply = self.client.get(f"{PREFIX}/runs/{old['id']}")
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["record"], old)
+        on_disk = json.loads((self.runs_dir / old["id"] / "record.json").read_text(encoding="utf-8"))
+        self.assertEqual(on_disk, old)
 
 
 class FailedRunTest(BackendCase):

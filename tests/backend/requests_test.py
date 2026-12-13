@@ -9,6 +9,15 @@ from _support import (FAKE_BASE, FAKE_TOKEN, PREFIX, BackendCase, data_url, jpeg
 
 SIZES = {"square": "1024x1024", "portrait": "1024x1536", "landscape": "1536x1024"}
 
+# The fifteen ratio ids of the shared contract, with the size each one sends: chosen by orientation.
+RATIO_SIZES = {
+    "1:1": "1024x1024",
+    "5:4": "1536x1024", "4:3": "1536x1024", "3:2": "1536x1024", "16:10": "1536x1024",
+    "16:9": "1536x1024", "2:1": "1536x1024", "21:9": "1536x1024", "3:1": "1536x1024",
+    "4:5": "1024x1536", "3:4": "1024x1536", "2:3": "1024x1536", "9:16": "1024x1536",
+    "1:2": "1024x1536", "1:3": "1024x1536",
+}
+
 
 class RequestTest(BackendCase):
 
@@ -57,6 +66,24 @@ class RequestTest(BackendCase):
                 self.assertEqual(self.fake.requests[before]["json"]["size"], size)
                 self.assertEqual(data["record"]["requested_size"], size)
 
+    def test_each_ratio_sends_its_orientation_size(self):
+        self.assertEqual(len(RATIO_SIZES), 15)
+        for aspect, size in RATIO_SIZES.items():
+            with self.subTest(aspect=aspect):
+                before = len(self.fake.requests)
+                data = self.run_to_end(aspect=aspect, quality="medium")
+                self.assertEqual(data["state"], "done", data)
+                self.assertEqual(self.fake.requests[before]["json"]["size"], size)
+                self.assertEqual(data["record"]["requested_size"], size)
+                self.assertEqual(data["record"]["request_body"]["size"], size)
+                self.assertEqual(data["record"]["aspect"], aspect)
+
+    def test_old_names_are_kept_in_the_record_as_sent(self):
+        for aspect in SIZES:
+            with self.subTest(aspect=aspect):
+                data = self.run_to_end(aspect=aspect)
+                self.assertEqual(data["record"]["aspect"], aspect)
+
     def test_post_reply_carries_masked_request_body(self):
         png = png_bytes(40, 30)
         reply = self.post_run(images=[{"name": "a.png", "data_url": data_url(png)}], aspect="landscape")
@@ -84,6 +111,15 @@ class ValidationTest(BackendCase):
                      {"prompt": "   "}, {"prompt": 5}, {"images": "x"}):
             with self.subTest(over=over):
                 self.assert_rejected(**over)
+        self.assertEqual(self.fake.requests, [])
+
+    def test_bad_shape_error_asks_for_a_ratio(self):
+        for aspect in ("wide", "16x9", "16:9 ", "9:21", "0:0", "Square", 1, None, ["1:1"]):
+            with self.subTest(aspect=aspect):
+                error = self.assert_rejected(aspect=aspect).json()["error"]
+                self.assertIn("ratio", error)
+                for ratio in RATIO_SIZES:
+                    self.assertIn(ratio, error)
         self.assertEqual(self.fake.requests, [])
 
     def test_more_than_sixteen_images_are_rejected(self):
