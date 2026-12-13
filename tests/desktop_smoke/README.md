@@ -17,7 +17,7 @@ The plugin file is the first argument, else `IMAGE_GEN_PLUGIN`, else `desktop/pl
 repository. Exit code 0 when every check passes, 1 otherwise.
 
 The pull request workflow `.github/workflows/tests.yml` runs the same command with
-`HERMES_DESKTOP_SRC` pointing at a checkout of the Hermes repo at the commit installed on the VPS.
+`HERMES_DESKTOP_SRC` pointing at a checkout of the newest commit on the Hermes repo's main branch.
 
 What it checks:
 
