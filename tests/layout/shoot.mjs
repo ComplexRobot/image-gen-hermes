@@ -1194,8 +1194,351 @@ function scenarios(ctx) {
         const bottom = Math.max(prompt.rect.y + prompt.rect.h, list.rect.y + list.rect.h) + 12
         return { clip: { x, y, width: right - x, height: bottom - y }, hold: { pointer: { x: 110, y: opt.height - 12 }, ready: OPEN_SHAPES } }
       }
+    },
+    // Tab round 2, the history detail: named blocks that collapse, the inputs' original names, JSON
+    // colours and the Restore settings button; the download name, file type and their settings.
+    {
+      name: 'detail-named-blocks',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        const record = await openRunDetail(page, 'r => r.inputs.length === 2', notes)
+        const d = await page.waitFor(
+          'three named blocks, the Restore button and both input tiles',
+          `(() => { const d = ${DETAIL}; return d && d.blocks.length === 3 && d.restore && d.tiles.filter(t => t.loaded).length === 2 && d })()`,
+          6000
+        )
+        notes.push(`blocks: ${d.blocks.map(b => `${J(b.name)} ${b.open === 'true' ? 'open' : 'closed'}`).join(', ')}; Restore button ${d.restore ? 'shown' : 'missing'}`)
+        notes.push(`input tiles: ${d.tiles.map(t => `alt ${J(t.alt)}, tooltip ${J(t.tip)}`).join('; ')}`)
+        const problems = []
+        if (d.blocks.map(b => b.name).join('|') !== 'Request body|Reply headers|JSON reply') problems.push(`the blocks should be named Request body, Reply headers and JSON reply, they show ${J(d.blocks.map(b => b.name))}`)
+        if (!d.blocks.every(b => b.open === 'true' && b.shown)) problems.push('every block should start open')
+        const names = record.inputs.map(i => i.name)
+        if (d.tiles.map(t => t.alt).join('|') !== names.join('|') || !d.tiles.every((t, i) => (t.tip || '').includes(names[i]))) problems.push(`the input tiles should carry the original names ${J(names)}`)
+        for (const name of ['Request body', 'JSON reply']) {
+          const b = d.blocks.find(x => x.name === name)
+          const c = Object.fromEntries((b?.colours || []).map(x => x.split('=')))
+          notes.push(`${name} colours: ${J(c)}`)
+          const bad = jsonColourProblem(c, name === 'JSON reply' ? ['key', 'string', 'number', 'punct'] : ['key', 'string', 'punct'])
+          if (bad) problems.push(`${name}: ${bad}`)
+          if (!b?.textIsJson) problems.push(`${name} text is not the record's JSON character for character`)
+        }
+        if (problems.length) throw new Error(problems.join('; '))
+        // Collapse Reply headers: its content stays in the page, hidden; the other two stay open.
+        const t = await page.evaluate(`(() => { const b = [...document.querySelectorAll('[role=dialog] [data-ig="detail-block"]')].find(x => x.getAttribute('data-block') === 'Reply headers'); const el = b?.querySelector('[data-ig="detail-block-toggle"]'); if (!el) return null; el.scrollIntoView({ block: 'nearest' }); const r = el.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`)
+        if (!t) throw new Error('no toggle on the Reply headers block')
+        await page.click(t)
+        const after = await page.waitFor(
+          'Reply headers to collapse with its content kept',
+          `(() => { const d = ${DETAIL}; const b = d && d.blocks.find(x => x.name === 'Reply headers'); return b && b.open === 'false' && !b.shown && b.textLength > 0 && d.blocks.filter(x => x.name !== 'Reply headers').every(x => x.open === 'true' && x.shown) && d })()`,
+          3000
+        )
+        notes.push(`after the Reply headers caret: ${after.blocks.map(b => `${b.name} ${b.open === 'true' ? 'open' : 'closed'} (${b.textLength} chars in the page)`).join(', ')}`)
+        await page.evaluate(`document.querySelector('[role=dialog] [data-ig="history-detail"]')?.closest('.overflow-y-auto')?.scrollTo(0, 0)`)
+      }
+    },
+    {
+      name: 'detail-json-colours',
+      needs: 'detail-named-blocks',
+      clip: true,
+      async run(page, notes) {
+        const r = await page.evaluate(`(() => { const b = [...document.querySelectorAll('[role=dialog] [data-ig="detail-block"]')].find(x => x.getAttribute('data-block') === 'JSON reply'); if (!b) return null; b.scrollIntoView({ block: 'nearest' }); const r = b.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(Math.min(r.height, window.innerHeight - r.top)) } })()`)
+        if (!r) throw new Error('no JSON reply block in the detail view')
+        notes.push(`JSON reply block at ${r.x},${r.y} ${r.w}x${r.h}`)
+        return { clip: { x: Math.max(0, r.x - 8), y: Math.max(0, r.y - 8), width: Math.min(r.w, 700) + 16, height: Math.min(r.h, 420) + 16, scale: 2 } }
+      }
+    },
+    {
+      name: 'restore-settings',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        // Something else in the form first, so the restore has to replace it.
+        await page.click(await page.evaluate(P("point('textarea')")))
+        await page.send('Input.insertText', { text: 'A different prompt that the restore replaces.' })
+        await page.send('DOM.setFileInputFiles', { files: inputFiles.slice(0, 1), objectId: (await page.evaluate(P('fileInput()'), { returnByValue: false })).objectId })
+        await page.waitFor('one input tile', `(${P("images('inputs')")} || []).filter(i => i.complete).length === 1`, 5000)
+        const record = await openRunDetail(page, 'r => r.inputs.length === 2', notes)
+        const restore = await page.waitFor('the Restore settings button', `(() => { const b = document.querySelector('[role=dialog] [data-ig="detail-restore"]'); if (!b || b.disabled) return null; const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), text: b.textContent.trim() } })()`, 5000)
+        const logBefore = await page.evaluate('window.__harness.backend.log.length')
+        await page.click(restore)
+        const want = { prompt: record.prompt, aspect: [OLD_SHAPES[record.aspect] ?? record.aspect], quality: record.quality, background: record.background, names: record.inputs.map(i => i.name) }
+        const got = await page.waitFor(
+          "the run's prompt, pickers and input images in the form",
+          `(() => { const f = ${FORM}; const w = ${J(want)}; return f.prompt === w.prompt && w.aspect.includes(f.aspect) && f.quality === w.quality && f.background === w.background && f.inputs.filter(i => i.loaded).map(i => i.alt).join('|') === w.names.join('|') && f })()`,
+          6000
+        )
+        notes.push(`clicked ${J(restore.text)}: prompt ${J(got.prompt.slice(0, 50))}…, shape ${J(got.aspect)} (record ${J(record.aspect)}), quality ${J(got.quality)}, background ${J(got.background)}, inputs ${J(got.inputs.map(i => i.alt))}`)
+        const calls = await page.evaluate(`window.__harness.backend.log.slice(${logBefore}).map(e => e.method + ' ' + e.path)`)
+        notes.push(`requests during the restore: ${J(calls)}`)
+        if (calls.some(c => !/^GET \/runs\/[^/]+\/files\/[^/]+$/.test(c))) throw new Error(`the restore asked for something other than the files route: ${J(calls)}`)
+        // The form's own saving keeps the restored prompt and shape (under the storage key form).
+        const stored = await page.waitFor('the restored form in storage', `(() => { const s = JSON.parse(localStorage.getItem('hermes.plugin.image-gen.form') || 'null'); return s && s.prompt === ${J(record.prompt)} && s.aspect === ${J(want.aspect[0])} && s })()`, 3000)
+        notes.push(`storage form: shape ${J(stored.aspect)}, quality ${J(stored.quality)}, background ${J(stored.background)}`)
+        await closeDialog(page)
+        await page.waitFor('the form still restored', `(() => { const f = ${FORM}; return f.prompt === ${J(record.prompt)} && f.inputs.filter(i => i.loaded).length === 2 })()`, 3000)
+        await page.evaluate(P('scrollTop()'))
+      }
+    },
+    {
+      name: 'gear-popover',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        // The gear sits just left of the Hide section bars toggle, fixed in the tab's corner, and
+        // covers no section when the tab is scrolled to its end.
+        await page.evaluate(P('scrollEnd()'))
+        await page.frames()
+        const g = await page.evaluate(GEAR)
+        if (!g.gear) throw new Error('no download settings gear in the tab')
+        notes.push(`gear ${g.gear.w}x${g.gear.h} at ${g.gear.x},${g.gear.y}; toggle at ${g.toggle?.x},${g.toggle?.y}; ${g.ws.right - (g.gear.x + g.gear.w)}px from the tab's right, ${g.ws.bottom - (g.gear.y + g.gear.h)}px from its bottom; covers ${g.covers.join(', ') || 'no section'}`)
+        const gap = g.toggle.x - (g.gear.x + g.gear.w)
+        if (gap < 0 || gap > 8 || Math.abs(g.gear.y + g.gear.h / 2 - (g.toggle.y + g.toggle.h / 2)) > 2) throw new Error(`the gear should sit just left of the toggle (gap ${gap}px)`)
+        if (g.ws.bottom - (g.gear.y + g.gear.h) > 32) throw new Error('the gear is not at the bottom of the tab')
+        if (g.covers.length) throw new Error(`scrolled to the end, the gear covers ${g.covers.join(', ')}`)
+        await page.evaluate(P('scrollTop()'))
+        await page.click(await page.evaluate(`(${GEAR}).gearPoint`))
+        const want = await page.evaluate(`(${EXPECTED_DEFAULT_NAME})(window.__harness.backend.state.records.find(r => r.state === 'done'))`)
+        const first = await page.waitFor('the popover with the live example of the default name', `(() => { const p = ${POPOVER}; return p && p.example === ${J(want)} && p })()`, 5000)
+        notes.push(`popover: pattern ${J(first.pattern)}, example ${J(first.example)} (expected ${J(want)} from the newest done run), type ${J(first.type)}, quality ${J(first.quality)}${first.qualityDisabled ? ' (greyed out)' : ''}`)
+        if (first.type !== 'png' || first.quality !== '100' || !first.qualityDisabled) throw new Error('the defaults should be PNG with quality 100, greyed out')
+        await page.evaluate(`(() => { const el = document.querySelector('[data-ig="download-pattern"]'); el.focus(); el.select() })()`)
+        await page.send('Input.insertText', { text: '%{model}_%Y%m%d_%{shape}_%{width}x%{height}%q' })
+        const ymd = await page.evaluate(`(() => { const d = new Date(Date.parse(window.__harness.backend.state.records.find(r => r.state === 'done').created_at)); const p = n => String(n).padStart(2, '0'); return d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) })()`)
+        const typed = await page.waitFor('the example to follow the typed pattern', `(() => { const p = ${POPOVER}; return p && p.example === ${J(`gpt-image-2-codex_${ymd}_1x1_1254x1254%q.png`)} && /%q/.test(p.note || '') && p })()`, 3000)
+        notes.push(`typed a pattern: example ${J(typed.example)}, note ${J(typed.note)}`)
+      }
+    },
+    {
+      name: 'download-types',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const record = await page.evaluate(`window.__harness.backend.state.records.find(r => r.background === 'transparent' && r.state === 'done')`)
+        // A fully transparent pixel of the canned transparent picture (the right half of its sky).
+        const spot = { x: 235, y: 5 }
+        const results = []
+        for (const type of ['png', 'webp', 'jpg']) {
+          await setDownloadType(page, type)
+          const n = await page.evaluate('window.__harness.saved.length')
+          await openRunDetail(page, `r => r.id === ${J(record.id)}`, notes)
+          const btn = await page.waitFor('the detail Download button', `(() => { const b = document.querySelector('[role=dialog] [data-ig="detail-download"]'); if (!b || b.disabled || !document.querySelector('[role=dialog] .ig-detail-image > img')?.complete) return null; const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`, 5000)
+          await page.click(btn)
+          await page.waitFor(`the ${type} download`, `window.__harness.saved.length === ${n + 1}`, 8000)
+          const got = await page.evaluate(`window.__harness.decodeSaved(-1, ${spot.x}, ${spot.y})`)
+          results.push({ type, ...got })
+          notes.push(`${type}: saved ${J(got.name)}, ${got.type}, ${got.bytes} bytes, ${got.width}x${got.height}, first bytes ${got.head.slice(0, 4).join(' ')}, pixel ${spot.x},${spot.y} = ${J(got.pixel)}`)
+          await closeDialog(page)
+        }
+        const original = await page.evaluate(`window.__harness.backend.state.files.get(${J(`${record.id}/output.png`)}).bytes`)
+        const [png, webp, jpg] = results
+        const problems = []
+        const stem = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{6}$/
+        if (png.type !== 'image/png' || !png.name.endsWith('.png') || png.bytes !== original || png.pixel[3] !== 0) problems.push(`PNG should be the original ${original} bytes with its transparency`)
+        if (webp.type !== 'image/webp' || !webp.name.endsWith('.webp') || webp.head[8] !== 0x57 || webp.pixel[3] > 16) problems.push('WebP should be an image/webp blob that keeps the transparency')
+        if (jpg.type !== 'image/jpeg' || !jpg.name.endsWith('.jpg') || jpg.head[0] !== 0xff || jpg.head[1] !== 0xd8 || jpg.pixel.slice(0, 3).some(v => v < 245) || jpg.pixel[3] !== 255) problems.push(`JPG should be an image/jpeg blob with the transparent pixel white, it is ${J(jpg.pixel)}`)
+        if (!results.every(r => stem.test(r.name.replace(/\.[a-z]+$/, '')))) problems.push(`every name should follow the default pattern: ${J(results.map(r => r.name))}`)
+        if (problems.length) throw new Error(problems.join('; '))
+        await page.click(await page.evaluate(`(${GEAR}).gearPoint`))
+        await page.waitFor('the popover with JPG picked', `(${POPOVER})?.type === 'jpg'`, 3000)
+      }
+    },
+    {
+      name: 'settings-download',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const gear = await page.evaluate(`(() => { const r = document.querySelector('[data-harness-settings]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+        await page.click(gear)
+        const row = await page.waitFor(
+          'the Image Gen entry under Settings → Plugins',
+          `(() => { const b = [...document.querySelectorAll('[data-harness-settings-area] [data-testid^="plugin-settings-row-desktop:"]')].find(x => /Image Gen/.test(x.textContent)); if (!b) return null; const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`,
+          3000
+        )
+        await page.click(row)
+        const s = await page.waitFor('the download name, file type and quality settings', `(() => { const p = ${SETTINGS_DOWNLOAD}; return p && p.example && p })()`, 3000)
+        notes.push(`settings page: switches ${s.switches}, pattern ${J(s.pattern)}, example ${J(s.example)}, type ${J(s.type)}, quality ${J(s.quality)}${s.qualityDisabled ? ' (greyed out)' : ''}`)
+        if (s.switches !== 1) throw new Error(`the settings page should keep one switch, it has ${s.switches}`)
+        if (s.type !== 'png' || s.quality !== '100' || !s.qualityDisabled) throw new Error('the page should show PNG with quality 100, greyed out')
+        const webp = await page.evaluate(`(() => { const b = document.querySelector('[data-harness-settings-area] [data-ig="download-type"] [data-id="webp"]'); const r = b.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 } })()`)
+        await page.click(webp)
+        await page.waitFor('WebP picked and the quality field enabled', `(() => { const p = ${SETTINGS_DOWNLOAD}; return p && p.type === 'webp' && !p.qualityDisabled })()`, 3000)
+        // The same store: the tab's popover shows the page's choice at once.
+        await page.click(await page.evaluate(`(${GEAR}).gearPoint`))
+        const pop = await page.waitFor('the tab popover to show WebP', `(() => { const p = ${POPOVER}; return p && p.type === 'webp' && !p.qualityDisabled && p })()`, 3000)
+        const saved = await page.evaluate(`localStorage.getItem('hermes.plugin.image-gen.download')`)
+        notes.push(`picked WebP on the page: the tab popover shows ${J(pop.type)}; storage download=${saved}`)
+        if (!/"type":"webp"/.test(saved || '') || !/"quality":100/.test(saved || '')) throw new Error(`the download setting was not saved: ${saved}`)
+      }
+    },
+    {
+      name: 'api-json-colours',
+      clip: true,
+      async run(page, notes) {
+        await load(page, url, { query: '&backend=auto' })
+        await openView(page, notes)
+        await page.click(await page.evaluate(P("point('textarea')")))
+        await page.send('Input.insertText', { text: 'A red apple on a plain white table, simple flat illustration.' })
+        await page.click(await page.waitFor('Generate to be enabled', `(() => { const p = ${P("point('generate')")}; return p && !p.disabled && p })()`, 3000))
+        const c = await page.waitFor(
+          'the finished run in the API output with JSON colours',
+          `(() => { const log = document.querySelector('[data-ig="api-log"]'); if (!log || !/done: /.test(log.textContent)) return null; const cols = {}; for (const s of log.querySelectorAll('[class^="ig-j-"]')) cols[s.className.replace('ig-j-', '')] = getComputedStyle(s).color; return cols.key && cols.string && cols.number && { cols, text: log.textContent } })()`,
+          10000
+        )
+        notes.push(`API output colours: ${J(c.cols)}`)
+        const bad = jsonColourProblem(Object.fromEntries(Object.entries(c.cols).map(([k, v]) => [`ig-j-${k}`, v])), ['key', 'string', 'number', 'word', 'punct'])
+        if (bad) throw new Error(bad)
+        if (!/request: \{"prompt": /.test(c.text)) throw new Error('the request line lost its text')
+        await settle(page)
+        const r = await page.evaluate(`(() => { const s = document.querySelector('[data-section="api"]'); s.scrollIntoView({ block: 'nearest' }); const b = s.querySelector('[data-ig="api-log"]'); b.scrollTop = 0; const r = s.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } })()`)
+        return { clip: { x: Math.max(0, r.x - 8), y: Math.max(0, r.y - 8), width: r.w + 16, height: r.h + 16, scale: 2 } }
+      }
     }
   ]
+}
+
+// ---------------------------------------------------------------------------------------------
+// helpers of the tab round 2 detail, restore and download scenarios (function declarations and
+// expressions the scenarios evaluate in the page)
+
+const OLD_SHAPES = { square: '1:1', portrait: '2:3', landscape: '3:2' }
+
+// The open detail view: its named blocks (name, caret state, whether the content shows, its text
+// length, whether that text is pretty JSON character for character, the colour of each JSON token
+// class), the Restore button and the input tiles.
+const DETAIL = `(() => {
+  const d = document.querySelector('[role=dialog]')
+  if (!d || !d.querySelector('[data-ig="history-detail"]')) return null
+  const shown = el => Boolean(el && el.getClientRects().length)
+  const isJson = text => { try { return JSON.stringify(JSON.parse(text), null, 1) === text } catch { return false } }
+  return {
+    blocks: [...d.querySelectorAll('[data-ig="detail-block"]')].map(b => {
+      const body = b.querySelector('[data-ig="detail-block-body"]')
+      const text = body ? body.textContent : ''
+      return {
+        name: b.querySelector('[data-ig="detail-block-name"]')?.textContent ?? null,
+        open: b.querySelector('[data-ig="detail-block-toggle"]')?.getAttribute('aria-expanded') ?? null,
+        shown: shown(body),
+        textLength: text.length,
+        textIsJson: isJson(text),
+        colours: [...new Set([...b.querySelectorAll('[class^="ig-j-"]')].map(s => s.className + '=' + getComputedStyle(s).color))]
+      }
+    }),
+    restore: Boolean(d.querySelector('[data-ig="detail-restore"]')),
+    tiles: [...d.querySelectorAll('.ig-inputs img')].map(i => ({ alt: i.alt, tip: i.getAttribute('data-tip') || i.title || '', loaded: i.complete && i.naturalWidth > 0 }))
+  }
+})()`
+
+// The form in the tab: the prompt, the value each picker shows (a pressed segment's id, or a
+// select's shown value) and the input tiles.
+const FORM = `(() => {
+  const picked = ig => {
+    const el = document.querySelector('[data-harness-workspace] [data-ig="' + ig + '"]')
+    if (!el) return null
+    const p = el.querySelector('[aria-pressed="true"]')
+    return p ? p.getAttribute('data-id') : (el.querySelector('[data-slot="select-value"]')?.textContent ?? null)
+  }
+  return {
+    prompt: document.querySelector('[data-harness-workspace] [data-ig="prompt"]')?.value ?? null,
+    aspect: picked('aspect'),
+    quality: picked('quality'),
+    background: picked('background'),
+    inputs: [...document.querySelectorAll('[data-section="inputs"] [data-ig="input"] img')].map(i => ({ alt: i.alt, loaded: i.complete && i.naturalWidth > 0 }))
+  }
+})()`
+
+// The download settings gear, the bars toggle, the tab's box and the sections the gear covers.
+const GEAR = `(() => {
+  const root = document.querySelector('[data-harness-workspace]')
+  const rect = el => { if (!el) return null; const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } }
+  const gear = rect(root.querySelector('[data-ig="download-gear"]'))
+  const toggle = rect(root.querySelector('[data-ig="bars-toggle"]'))
+  const ws = root.getBoundingClientRect()
+  const covers = gear ? [...root.querySelectorAll('[data-section]')].filter(s => { const r = s.getBoundingClientRect(); return !(r.right <= gear.x || gear.x + gear.w <= r.left || r.bottom <= gear.y || gear.y + gear.h <= r.top) }).map(s => s.getAttribute('data-section')) : []
+  return { gear, toggle, ws: { right: Math.round(ws.right), bottom: Math.round(ws.bottom) }, covers, gearPoint: gear ? { x: gear.x + gear.w / 2, y: gear.y + gear.h / 2 } : null }
+})()`
+
+// The download settings inside one container (the gear's popover or the settings page).
+const READ_FIELDS = `(el => {
+  const q = s => el.querySelector(s)
+  const t = q('[data-ig="download-type"] [aria-pressed="true"]')
+  const qa = q('[data-ig="download-quality"]')
+  return {
+    pattern: q('[data-ig="download-pattern"]')?.value ?? null,
+    example: q('[data-ig="download-example"]')?.textContent ?? null,
+    note: q('[data-ig="download-unknown"]')?.textContent ?? null,
+    type: t ? t.getAttribute('data-id') : null,
+    quality: qa ? qa.value : null,
+    qualityDisabled: Boolean(qa?.disabled),
+    switches: el.querySelectorAll('[role=switch]').length
+  }
+})`
+const POPOVER = `(() => { const p = document.querySelector('[data-ig="download-popover"]'); return p && p.getClientRects().length ? ${READ_FIELDS}(p) : null })()`
+const SETTINGS_DOWNLOAD = `(() => { const a = document.querySelector('[data-harness-settings-area]'); return a && a.querySelector('[data-ig="download-pattern"]') ? ${READ_FIELDS}(a) : null })()`
+
+// The default pattern's name for a record: date and time of created_at in this computer's zone,
+// and the first six of the run id's eight hex digits.
+const EXPECTED_DEFAULT_NAME = `(r => { const d = new Date(Date.parse(r.created_at)); const p = n => String(n).padStart(2, '0'); return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + '_' + p(d.getHours()) + '-' + p(d.getMinutes()) + '-' + p(d.getSeconds()) + '_' + r.id.slice(-8, -2) + '.png' })`
+
+// The computed colours of the JSON token classes `c` ({ 'ig-j-key': 'rgb(…)', … }): a problem when
+// a wanted class is missing or two wanted classes share one colour (a theme variable the page lacks
+// falls back to the text colour, so every class would match the punctuation).
+function jsonColourProblem(c, wanted) {
+  const missing = wanted.filter(k => !c[`ig-j-${k}`])
+  if (missing.length) return `no ${missing.join(', ')} colour`
+  const seen = new Map()
+  for (const k of wanted) {
+    const v = c[`ig-j-${k}`]
+    if (seen.has(v)) return `${seen.get(v)} and ${k} share the colour ${v}`
+    seen.set(v, k)
+  }
+  return null
+}
+
+// Click the history row of the first canned run `predicate` matches and wait for its detail view
+// with every image loaded. Returns the record.
+async function openRunDetail(page, predicate, notes) {
+  const record = await page.evaluate(`window.__harness.backend.state.records.find(${predicate})`)
+  if (!record) throw new Error(`no canned run matches ${predicate}`)
+  const p = await page.waitFor(
+    `run ${record.id} in the history list`,
+    `(() => { const b = document.querySelector('[data-section="history"] [data-run-id=${J(record.id)}]'); if (!b) return null; b.scrollIntoView({ block: 'nearest' }); const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`,
+    5000
+  )
+  await page.click(p)
+  await page.waitFor(
+    `the detail view of run ${record.id}`,
+    `(() => { const d = document.querySelector('[role=dialog] [data-ig="history-detail"]'); if (!d) return false; const imgs = [...d.querySelectorAll('img')]; return imgs.length >= 1 + ${record.inputs.length} && imgs.every(i => i.complete) })()`,
+    6000
+  )
+  notes?.push(`opened the detail view of run ${record.id} (${record.inputs.length} inputs)`)
+  return record
+}
+
+async function closeDialog(page) {
+  const close = await page.evaluate(`(() => { const b = document.querySelector('[role=dialog] [data-slot="dialog-close-button"]'); if (!b) return null; const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`)
+  if (!close) throw new Error('no close button on the detail view')
+  await page.click(close)
+  await page.waitFor('the detail view to close', `!document.querySelector('[role=dialog]')`, 3000)
+}
+
+// Pick a file type in the gear's popover, then close the popover with the gear.
+async function setDownloadType(page, type) {
+  const gear = await page.evaluate(`(${GEAR}).gearPoint`)
+  if (!gear) throw new Error('no download settings gear in the tab')
+  await page.click(gear)
+  const b = await page.waitFor(
+    'the file type picker in the popover',
+    `(() => { const b = document.querySelector('[data-ig="download-popover"] [data-ig="download-type"] [data-id=${J(type)}]'); if (!b) return null; const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`,
+    3000
+  )
+  await page.click(b)
+  await page.waitFor(`${type} picked`, `(${POPOVER})?.type === ${J(type)}`, 3000)
+  await page.click(gear)
+  await page.waitFor('the popover to close', `!(${POPOVER})`, 3000)
 }
 
 // ---------------------------------------------------------------------------------------------

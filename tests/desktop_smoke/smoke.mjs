@@ -766,6 +766,264 @@ const failedLine = text => text.split('\n').filter(l => /\bfailed: /.test(l)).po
   check('unknown run: the output section shows HTTP 404', /HTTP 404/.test(o.text) && o.imgs === 0 && !o.download, `text ${JSON.stringify(o.text)}`)
   v.unmount()
 }
+
+// D (tab round 2). The download name and its settings, the restore of a run's settings, the detail
+// view's named blocks and JSON colours. The view saves a download itself through a link with a
+// download name; this pass records each such click and cancels it, and keeps each blob the link
+// points at.
+{
+  const saved = []
+  const blobs = new Map()
+  const urlApi = { create: URL.createObjectURL, revoke: URL.revokeObjectURL }
+  URL.createObjectURL = blob => {
+    const id = `blob:smoke/${blobs.size + 1}`
+    blobs.set(id, blob)
+    return id
+  }
+  URL.revokeObjectURL = () => {}
+  const onLinkClick = e => {
+    const a = e.target?.closest?.('a[download]')
+    if (!a) return
+    e.preventDefault()
+    saved.push({ name: a.getAttribute('download'), href: a.getAttribute('href') })
+  }
+  document.addEventListener('click', onLinkClick, true)
+  const setValue = async (el, value) => {
+    const proto = el.tagName === 'TEXTAREA' ? w.HTMLTextAreaElement.prototype : w.HTMLInputElement.prototype
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value)
+    el.dispatchEvent(new w.Event('input', { bubbles: true }))
+    await settle(30)
+  }
+  const p2 = n => String(n).padStart(2, '0')
+  const defaultName = r => {
+    const d = new Date(Date.parse(r.created_at))
+    return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}_${p2(d.getHours())}-${p2(d.getMinutes())}-${p2(d.getSeconds())}_${r.id.slice(-8, -2)}`
+  }
+  // The value a picker shows: a pressed segment's id, or a select's shown value.
+  const picked = (root, ig) => {
+    const el = root.querySelector(`[data-ig="${ig}"]`)
+    const p = el?.querySelector('[aria-pressed="true"]')
+    return p ? p.getAttribute('data-id') : el?.querySelector('[data-slot="select-value"]')?.textContent ?? null
+  }
+
+  check('the word lossless appears nowhere in the plugin', !/lossless/i.test(source))
+
+  const backend = createFakeBackend({ mode: 'auto', autoMs: 80, newestDone: true })
+  const v = await mountView(backend)
+  const done = backend.state.records.find(r => r.state === 'done')
+  const dl = () => v.q('[data-ig="output-download"]')
+  await waitUntil('the newest done run with its download button', () => v.output().imgs > 0 && dl() && !dl().disabled)
+  dl()?.click()
+  await waitUntil('the download link', () => saved.length === 1)
+  {
+    const s = saved[0]
+    const blob = s && blobs.get(s.href)
+    const original = backend.state.files.get(`${done.id}/output.png`)
+    check(
+      "download: the default name is the run's date, time and code, and PNG saves the original bytes through a named link",
+      s?.name === `${defaultName(done)}.png` && blob?.type === 'image/png' && blob?.size === original.bytes && downloads.length === 0,
+      `saved ${JSON.stringify(s?.name)} (expected ${JSON.stringify(`${defaultName(done)}.png`)}), ${blob?.type}, ${blob?.size} of ${original.bytes} bytes, gateway downloads ${downloads.length}`
+    )
+  }
+
+  // The gear's popover: the pattern, its live example, the file type and the quality.
+  v.q('[data-ig="download-gear"]')?.click()
+  const pop = () => v.q('[data-ig="download-popover"]')
+  const ex = () => pop()?.querySelector('[data-ig="download-example"]')?.textContent ?? null
+  const field = sel => pop()?.querySelector(sel)
+  await waitUntil('the live example', () => ex() === `${defaultName(done)}.png`)
+  check(
+    'settings: the gear opens a popover with the pattern, its live example from the newest done run, PNG and quality 100 greyed out',
+    ex() === `${defaultName(done)}.png` &&
+      field('[data-ig="download-pattern"]')?.value === '%Y-%m-%d_%H-%M-%S_%{code}' &&
+      picked(pop() ?? document, 'download-type') === 'png' &&
+      field('[data-ig="download-quality"]')?.value === '100' &&
+      field('[data-ig="download-quality"]')?.disabled === true,
+    `popover ${pop() ? 'open' : 'missing'}, example ${JSON.stringify(ex())}, pattern ${JSON.stringify(field('[data-ig="download-pattern"]')?.value)}, type ${picked(pop() ?? document, 'download-type')}, quality ${JSON.stringify(field('[data-ig="download-quality"]')?.value)} disabled ${field('[data-ig="download-quality"]')?.disabled}`
+  )
+
+  // Cleaning: the example and the saved name follow each pattern.
+  const cases = [
+    ['.a<b>c|%{model}. .', 'a-b-c-gpt-image-2-codex.png'],
+    ['nul', 'nul_.png'],
+    ['con.%{width}', 'con_.1254.png'],
+    ['x'.repeat(200), `${'x'.repeat(180)}.png`],
+    ['  . ', `${defaultName(done)}.png`],
+    ['', `${defaultName(done)}.png`],
+    ['%q_%{nope}_%%_%{shape}_%{inputs}', '%q_%{nope}_%_1x1_0.png']
+  ]
+  const got = []
+  for (const [pattern, want] of cases) {
+    const input = field('[data-ig="download-pattern"]')
+    if (input) await setValue(input, pattern)
+    await waitUntil(`the example for ${pattern}`, () => ex() === want, 1500)
+    got.push(`${JSON.stringify(pattern)} -> ${JSON.stringify(ex())}${ex() === want ? '' : ` (expected ${JSON.stringify(want)})`}`)
+  }
+  check('download name: each pattern is cleaned as the design says', got.every(g => !g.includes('expected')), got.join('; '))
+  const note = pop()?.querySelector('[data-ig="download-unknown"]')?.textContent ?? ''
+  check('download name: a note names the unknown codes, kept as typed', /%q/.test(note) && /%\{nope\}/.test(note), JSON.stringify(note))
+  {
+    const input = field('[data-ig="download-pattern"]')
+    if (input) await setValue(input, '.a<b>c|%{model}. .')
+    const n = saved.length
+    dl()?.click()
+    await waitUntil('the second download link', () => saved.length === n + 1)
+    check('download: the saved name is the cleaned pattern', saved[n]?.name === 'a-b-c-gpt-image-2-codex.png', JSON.stringify(saved[n]?.name))
+    if (input) await setValue(input, '%Y-%m-%d_%H-%M-%S_%{code}')
+  }
+
+  // The settings page shows the same three settings, from the same store.
+  {
+    const sp = v.ctx.settingsPages[0]?.page
+    const errors = []
+    const box = document.createElement('div')
+    document.body.appendChild(box)
+    const root = createRoot(box, { onUncaughtError: e => errors.push(String(e?.message || e)), onCaughtError: e => errors.push(String(e?.message || e)) })
+    root.render(React.createElement(sp.render))
+    await settle(50)
+    const q = sel => box.querySelector(sel)
+    const before = { pattern: q('[data-ig="download-pattern"]')?.value, type: picked(box, 'download-type'), quality: q('[data-ig="download-quality"]')?.value, disabled: q('[data-ig="download-quality"]')?.disabled, switches: box.querySelectorAll('[role=switch]').length }
+    q('[data-ig="download-type"] [data-id="webp"]')?.click()
+    await settle(50)
+    const stored = v.ctx.store.download ? JSON.parse(v.ctx.store.download) : null
+    check(
+      'settings page: the download name, file type and quality, one store with the tab, saved in ctx.storage',
+      errors.length === 0 &&
+        before.pattern === '%Y-%m-%d_%H-%M-%S_%{code}' &&
+        before.type === 'png' &&
+        before.quality === '100' &&
+        before.disabled === true &&
+        before.switches === 1 &&
+        picked(pop() ?? document, 'download-type') === 'webp' &&
+        field('[data-ig="download-quality"]')?.disabled === false &&
+        stored?.type === 'webp' &&
+        stored?.quality === 100,
+      errors[0] || `page ${JSON.stringify(before)}; after picking WebP on the page the tab popover shows ${picked(pop() ?? document, 'download-type')}; storage download=${v.ctx.store.download}`
+    )
+    q('[data-ig="download-type"] [data-id="png"]')?.click()
+    await settle(30)
+    root.unmount()
+    box.remove()
+  }
+  v.q('[data-ig="download-gear"]')?.click()
+  await settle(30)
+
+  // The detail view of the run with two inputs: named blocks, JSON colours, the inputs' names.
+  const r1 = backend.state.records.find(r => r.inputs.length === 2)
+  const dialog = () => v.q('[role=dialog] [data-ig="history-detail"]')
+  const openRun = async id => {
+    v.q('[role=dialog] [data-slot="dialog-close-button"]')?.click()
+    await waitUntil('no detail view', () => !dialog())
+    await waitUntil('the history row', () => v.q(`[data-run-id="${id}"]`))
+    v.q(`[data-run-id="${id}"]`)?.click()
+    await waitUntil('the detail view', () => dialog()?.querySelector('[data-ig="detail-restore"]'))
+    await settle(80)
+  }
+  await openRun(r1.id)
+  const blocks = () => [...(dialog()?.querySelectorAll('[data-ig="detail-block"]') ?? [])]
+  const blockInfo = () =>
+    blocks().map(b => ({
+      name: b.querySelector('[data-ig="detail-block-name"]')?.textContent ?? null,
+      open: b.querySelector('[data-ig="detail-block-toggle"]')?.getAttribute('aria-expanded'),
+      hidden: Boolean(b.querySelector('[data-ig="detail-block-body"]')?.hidden),
+      text: b.querySelector('[data-ig="detail-block-body"]')?.textContent ?? '',
+      keys: b.querySelectorAll('.ig-j-key').length
+    }))
+  const b0 = blockInfo()
+  check(
+    'detail: Request body, Reply headers and JSON reply have names and start open',
+    b0.map(b => b.name).join('|') === 'Request body|Reply headers|JSON reply' && b0.every(b => b.open === 'true' && !b.hidden),
+    JSON.stringify(b0.map(b => [b.name, b.open, b.hidden]))
+  )
+  check(
+    'detail: the request body and the JSON reply are coloured and keep the record text character for character',
+    b0[0]?.keys > 0 && b0[2]?.keys > 0 && b0[0]?.text === JSON.stringify(r1.request_body, null, 1) && b0[2]?.text === JSON.stringify(r1.reply_json, null, 1),
+    JSON.stringify(b0.map(b => `${b.name}: ${b.keys} keys, ${b.text.length} chars`))
+  )
+  blocks()[1]?.querySelector('[data-ig="detail-block-toggle"]')?.click()
+  await settle(30)
+  const b1 = blockInfo()
+  check(
+    'detail: a caret collapses one block and keeps its content in the page',
+    b1[1]?.open === 'false' && b1[1]?.hidden && b1[1]?.text.includes('x-codex-active-limit') && b1[0]?.open === 'true' && b1[2]?.open === 'true',
+    JSON.stringify(b1.map(b => [b.name, b.open, b.hidden, b.text.length]))
+  )
+  const tileAlts = () => [...(dialog()?.querySelectorAll('.ig-inputs img') ?? [])].map(i => i.alt)
+  await waitUntil('both input tiles', () => tileAlts().length === 2)
+  check('detail: the input tiles show the original file names', tileAlts().join('|') === r1.inputs.map(i => i.name).join('|'), JSON.stringify(tileAlts()))
+
+  // Restore: the prompt, the pickers and the input list.
+  await v.type('A prompt the restore replaces')
+  const form = () => {
+    const tab = v.q('[data-section="prompt"]')
+    return {
+      prompt: v.q('[data-ig="prompt"]')?.value,
+      aspect: tab ? picked(tab, 'aspect') : null,
+      quality: tab ? picked(tab, 'quality') : null,
+      background: tab ? picked(tab, 'background') : null,
+      inputs: [...(v.q('[data-section="inputs"]')?.querySelectorAll('[data-ig="input"] img') ?? [])].map(i => i.alt)
+    }
+  }
+  const restoreBtn = () => v.q('[role=dialog] [data-ig="detail-restore"]')
+  restoreBtn()?.click()
+  await waitUntil('the restored form', () => form().prompt === r1.prompt && form().inputs.length === 2)
+  const f1 = form()
+  const storedForm = v.ctx.store.form ? JSON.parse(v.ctx.store.form) : null
+  check(
+    "restore: the run's prompt, shape (an old record's portrait as the ratio id 2:3), quality, background and inputs under their names, kept in the form storage",
+    f1.prompt === r1.prompt &&
+      r1.aspect === 'portrait' &&
+      f1.aspect === '2:3' &&
+      f1.quality === r1.quality &&
+      f1.background === r1.background &&
+      f1.inputs.join('|') === r1.inputs.map(i => i.name).join('|') &&
+      storedForm?.prompt === r1.prompt &&
+      storedForm?.aspect === '2:3',
+    `${JSON.stringify(f1)}; storage form=${v.ctx.store.form}`
+  )
+
+  // A record without names: the stored file names.
+  backend.state.records.find(r => r.id === r1.id).inputs.forEach(i => delete i.name)
+  await openRun(r1.id)
+  await waitUntil('both input tiles', () => tileAlts().length === 2)
+  restoreBtn()?.click()
+  await waitUntil('the inputs under their stored names', () => form().inputs.join('|') === 'input-1.png|input-2.png')
+  check('restore: a record without names restores the inputs under their stored file names', form().inputs.join('|') === 'input-1.png|input-2.png' && tileAlts().join('|') === 'input-1.png|input-2.png', `form ${JSON.stringify(form().inputs)}, detail ${JSON.stringify(tileAlts())}`)
+
+  // A stored image that fails to load: nothing changes, and a warning names the file.
+  backend.state.files.delete(`${r1.id}/input-2.png`)
+  await v.type('Keep this prompt')
+  await openRun(r1.id)
+  const notesBefore = calls.filter(c => c[0] === 'host.notify').length
+  restoreBtn()?.click()
+  await waitUntil('a warning', () => calls.filter(c => c[0] === 'host.notify').length > notesBefore && !restoreBtn()?.disabled)
+  await settle(50)
+  const warn = calls.filter(c => c[0] === 'host.notify').slice(notesBefore).map(c => c[1])
+  check(
+    'restore: an input that fails to load changes nothing and a warning names the file',
+    form().prompt === 'Keep this prompt' && form().inputs.join('|') === 'input-1.png|input-2.png' && warn.some(n => n?.kind === 'warning' && /input-2\.png/.test(n.message)),
+    `prompt ${JSON.stringify(form().prompt)}, inputs ${JSON.stringify(form().inputs)}, notices ${JSON.stringify(warn)}`
+  )
+  v.q('[role=dialog] [data-slot="dialog-close-button"]')?.click()
+  await settle(30)
+
+  // JSON colours in the API output: the request line and the JSON reply of a run.
+  await v.type('A yellow pear')
+  v.q('[data-ig="generate"]')?.click()
+  await waitUntil('the run to end', () => /done: /.test(v.apiText()))
+  await settle(50)
+  const log = v.q('[data-ig="api-log"]')
+  check(
+    'API output: the request line and the JSON reply are coloured and the text is unchanged',
+    log?.querySelectorAll('.ig-j-key').length > 4 && /request: \{"prompt": "A yellow pear"/.test(v.apiText()) && v.apiText().includes('"model": "gpt-image-2-codex"'),
+    `${log?.querySelectorAll('.ig-j-key').length ?? 0} coloured keys`
+  )
+  check('pass D: the view renders without errors', v.errors.length === 0, v.errors[0]?.split('\n')[0] ?? '')
+  v.unmount()
+  document.removeEventListener('click', onLinkClick, true)
+  URL.createObjectURL = urlApi.create
+  URL.revokeObjectURL = urlApi.revoke
+}
 {
   const off = passCBackends.flatMap(b => b.offContract)
   check('pass C calls only contract routes and parameters', off.length === 0, [...new Set(off)].join(', '))

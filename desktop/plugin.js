@@ -6,8 +6,9 @@
 //
 // Every route, field and value comes from the plan's "Constraints, Shared contract":
 //   POST /runs, GET /runs/{id}, GET /history?limit=&before=, GET /runs/{id}/files/{name}, GET /quota
-// under /api/plugins/image-gen, reached with ctx.rest. Images arrive as data URLs from the backend,
-// downloads go through captureGatewayFileDownload() with the stored path on the backend.
+// under /api/plugins/image-gen, reached with ctx.rest. Images arrive as data URLs from the backend;
+// a download saves those bytes through a link with a download name, and falls back to
+// captureGatewayFileDownload() with the stored path on the backend.
 //
 // Nothing touches the DOM, storage or the network at module load. register() reads ctx.storage, adds
 // the stylesheet and wires the contributions; the components do the rest.
@@ -29,8 +30,13 @@ import {
   GlyphSpinner,
   host,
   icons,
+  Input,
+  ListRow,
   LogView,
   PALETTE_AREA,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
   ROUTES_AREA,
   SegmentedControl,
   Textarea,
@@ -788,7 +794,7 @@ function startRun(info, resumed = false) {
     runId: info.id,
     sent: true
   })
-  log(`${t}  request: ${pyJson(info.requestBody ?? null)}`)
+  log({ text: `${t}  request: ${pyJson(info.requestBody ?? null)}`, jsonFrom: `${t}  request: `.length })
   schedulePoll(info.id, 0)
 }
 
@@ -886,7 +892,7 @@ function finishRun(id, record) {
     log(headers.map(pair => (Array.isArray(pair) ? `${pair[0]}: ${pair[1] ?? ''}` : String(pair))).join('\n'))
   }
 
-  log(record.reply_json === null || record.reply_json === undefined ? 'no JSON reply' : prettyJson(record.reply_json))
+  log(record.reply_json === null || record.reply_json === undefined ? 'no JSON reply' : { text: prettyJson(record.reply_json), jsonFrom: 0 })
 
   if (!done) {
     // record.error starts with `HTTP <status>: ` when a reply came; the line names the status once.
@@ -942,6 +948,7 @@ async function openDetail(id) {
     }
 
     record = reply.record
+    rememberRecord(record)
     S.detail.set({ id, loading: false, record, inputs: [] })
   } catch (error) {
     if (!stale()) {
@@ -980,7 +987,7 @@ async function openDetail(id) {
           S.detail.set(prev => {
             const list = [...(prev.inputs ?? [])]
 
-            list[index] = { name: input.file, dataUrl: file?.data_url }
+            list[index] = { name: inputName(input), file: input.file, dataUrl: file?.data_url, bytes: file?.bytes ?? input.bytes, mime: input.mime }
 
             return { ...prev, inputs: list }
           })
@@ -1518,6 +1525,13 @@ function InputsSection() {
 function OutputActions() {
   const latest = useStore(S.latest)
 
+  // The latest output's record, read when the image loads, names the download.
+  useEffect(() => {
+    if (latest.id && !latest.failure) {
+      void ensureRecord(latest.id)
+    }
+  }, [latest.id, latest.failure])
+
   // A failure has no image to save.
   if (latest.failure) {
     return null
@@ -1527,8 +1541,8 @@ function OutputActions() {
     icon: 'cloud-download',
     label: 'Download',
     dataIg: 'output-download',
-    disabled: !latest.path,
-    onClick: () => startDownload(latest, suggestedName(latest.id, latest.name))
+    disabled: !latest.dataUrl && !latest.path,
+    onClick: () => void saveImage(latest)
   })
 }
 
@@ -1662,7 +1676,7 @@ function ApiSection() {
     children: jsx(LogView, {
       className: 'ig-log',
       'data-ig': 'api-log',
-      children: text || 'Each run writes its request, the reply status, every reply header and the whole JSON reply here.'
+      children: text ? jsx(LogLines, { lines, run, now }) : 'Each run writes its request, the reply status, every reply header and the whole JSON reply here.'
     })
   })
 }
@@ -1841,6 +1855,717 @@ function HistorySection() {
   })
 }
 
+// --- download name, file type, restore and JSON colours (tab round 2) -------------------------------
+//
+// ctx.storage key `download`: { pattern, type, quality }, the Download buttons' name pattern, file
+// type (png, webp or jpg) and the quality of a WebP or JPG. Both the page's gear popover and the
+// settings page read and write this one store.
+
+const STORAGE_DOWNLOAD = 'download'
+const DEFAULT_PATTERN = '%Y-%m-%d_%H-%M-%S_%{code}'
+const DEFAULT_DOWNLOAD = { pattern: DEFAULT_PATTERN, type: 'png', quality: 100 }
+const DOWNLOAD_TYPES = [
+  { id: 'png', label: 'PNG' },
+  { id: 'webp', label: 'WebP' },
+  { id: 'jpg', label: 'JPG' }
+]
+const DOWNLOAD_MIME = { png: 'image/png', webp: 'image/webp', jpg: 'image/jpeg' }
+const MIME_EXT = { 'image/png': '.png', 'image/webp': '.webp', 'image/jpeg': '.jpg', 'image/gif': '.gif' }
+const NAME_CAP = 180
+// Pixel data, not a UI colour: what a transparent area becomes in a JPG.
+const JPG_BACKDROP = 'white'
+const JSON_COLOUR_CAP = 200000
+
+const DATE_CODES = {
+  Y: d => String(d.getFullYear()),
+  y: d => pad(d.getFullYear() % 100),
+  m: d => pad(d.getMonth() + 1),
+  d: d => pad(d.getDate()),
+  H: d => pad(d.getHours()),
+  M: d => pad(d.getMinutes()),
+  S: d => pad(d.getSeconds())
+}
+const NAME_VALUES = ['id', 'code', 'hash', 'width', 'height', 'model', 'shape', 'quality', 'background', 'inputs', 'request']
+const PATTERN_HELP =
+  'Date and time of the run: %Y year, %y two-digit year, %m month, %d day, %H hour, %M minute, %S second. Values: %{id} %{code} %{hash} %{width} %{height} %{model} %{shape} %{quality} %{background} %{inputs} %{request}. %% gives %.'
+// The live example's values when the loaded history has no finished run.
+const SAMPLE_VALUES = {
+  createdMs: new Date(2026, 11, 13, 14, 5, 9).getTime(),
+  id: '20261213-140509-a1b2c3d4',
+  code: 'a1b2c3',
+  hash: '3f9a01c2',
+  width: '1672',
+  height: '941',
+  model: 'gpt-image-2-codex',
+  shape: '16x9',
+  quality: 'high',
+  background: 'opaque',
+  inputs: '2',
+  request: 'bd387edf-ed4d-4149-8bec-afc0c4ee5131'
+}
+
+const downloadStore = createStore({ ...DEFAULT_DOWNLOAD })
+// Run records read in this session, by id: they name downloads and the live example.
+const recordCache = new Map()
+
+function normalizeDownload(raw) {
+  const r = raw && typeof raw === 'object' ? raw : {}
+  const q = Number(r.quality)
+
+  return {
+    pattern: typeof r.pattern === 'string' ? r.pattern.slice(0, 1000) : DEFAULT_PATTERN,
+    type: typeof r.type === 'string' && Object.hasOwn(DOWNLOAD_MIME, r.type) ? r.type : DEFAULT_DOWNLOAD.type,
+    quality: Number.isInteger(q) && q >= 1 && q <= 100 ? q : DEFAULT_DOWNLOAD.quality
+  }
+}
+
+function setDownload(patch) {
+  const next = normalizeDownload({ ...downloadStore.get(), ...patch })
+
+  downloadStore.set(next)
+  storageSet(STORAGE_DOWNLOAD, next)
+}
+
+function rememberRecord(record) {
+  if (record && typeof record === 'object' && typeof record.id === 'string') {
+    recordCache.set(record.id, record)
+  }
+}
+
+// The record of a finished run, from this session's cache or GET /runs/{id}; null while it runs
+// or when it cannot be read.
+async function ensureRecord(id) {
+  if (recordCache.has(id)) {
+    return recordCache.get(id)
+  }
+
+  try {
+    const reply = await rest(`/runs/${enc(id)}`, { timeoutMs: READ_TIMEOUT_MS })
+
+    rememberRecord(reply?.record)
+
+    return reply?.record ?? null
+  } catch {
+    return null
+  }
+}
+
+const inputName = input => (typeof input?.name === 'string' && input.name.trim() ? input.name : String(input?.file ?? ''))
+
+// FNV-1a over the prompt's UTF-8 bytes: the same eight hex digits for the same prompt, computed
+// at once, with no need for the browser's secure-context digest.
+function promptHash(text) {
+  let h = 0x811c9dc5
+
+  for (const byte of new TextEncoder().encode(String(text))) {
+    h ^= byte
+    h = Math.imul(h, 0x01000193) >>> 0
+  }
+
+  return h.toString(16).padStart(8, '0')
+}
+
+// A shape as a ratio with x between the numbers: 16:9 gives 16x9, an old record's portrait 2x3.
+const shapeText = aspect => String(ASPECT_ALIASES[aspect] ?? aspect ?? '').replace(':', 'x')
+
+// The named values of a record, or of a history item while its record is not read yet.
+function nameValues(source) {
+  const id = String(source?.id ?? '')
+  const hex = /-([0-9a-f]{8})$/.exec(id)?.[1]
+  const size = sizeText(source?.output?.pixel_size ?? source?.pixel_size)
+  const [width, height] = size && /^\d+x\d+$/.test(size) ? size.split('x') : ['', '']
+  const inputs = Array.isArray(source?.inputs) ? source.inputs.length : source?.input_count
+
+  return {
+    createdMs: parseTime(source?.created_at),
+    id,
+    code: hex ? hex.slice(0, 6) : '',
+    hash: typeof source?.prompt === 'string' ? promptHash(source.prompt) : '',
+    width,
+    height,
+    model: source?.reported?.model ?? '',
+    shape: shapeText(source?.aspect),
+    quality: source?.quality ?? '',
+    background: source?.background ?? '',
+    inputs: inputs ?? '',
+    request: source?.request_id ?? ''
+  }
+}
+
+// %X is a date code, %{name} a named value, %% one percent sign. Anything unknown stays as typed.
+function expandPattern(pattern, values) {
+  const text = String(pattern ?? '')
+  const date = values.createdMs === null || values.createdMs === undefined ? null : new Date(values.createdMs)
+  const unknown = []
+  let out = ''
+
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]
+    const next = text[i + 1]
+
+    if (c !== '%') {
+      out += c
+    } else if (next === '%') {
+      out += '%'
+      i++
+    } else if (next === '{' && text.indexOf('}', i + 2) > 0) {
+      const end = text.indexOf('}', i + 2)
+      const key = text.slice(i + 2, end)
+
+      if (NAME_VALUES.includes(key)) {
+        out += String(values[key] ?? '')
+      } else {
+        out += text.slice(i, end + 1)
+        unknown.push(text.slice(i, end + 1))
+      }
+
+      i = end
+    } else if (next && /[A-Za-z]/.test(next)) {
+      if (DATE_CODES[next]) {
+        out += date ? DATE_CODES[next](date) : ''
+      } else {
+        out += `%${next}`
+        unknown.push(`%${next}`)
+      }
+
+      i++
+    } else {
+      out += c
+    }
+  }
+
+  return { text: out, unknown: [...new Set(unknown)] }
+}
+
+// Characters Windows refuses become dashes; spaces and periods at the end and periods at the start
+// go; a reserved device name gets an underscore; the name stops at NAME_CAP characters.
+function cleanName(text) {
+  // eslint-disable-next-line no-control-regex
+  let name = String(text).replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
+
+  name = name.replace(/[ .]+$/, '').replace(/^\.+/, '')
+
+  if (name.length > NAME_CAP) {
+    name = name.slice(0, NAME_CAP).replace(/[ .]+$/, '')
+  }
+
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i.test(name)) {
+    name = name.replace(/^([^.]+)/, '$1_')
+  }
+
+  return name
+}
+
+// The name without its extension, and the unknown codes the pattern holds.
+function downloadName(settings, values) {
+  const expanded = expandPattern(settings.pattern, values)
+  const base = cleanName(expanded.text) || cleanName(expandPattern(DEFAULT_PATTERN, values).text) || 'image'
+
+  return { base, unknown: expanded.unknown }
+}
+
+function decodeImage(src) {
+  return new Promise((resolve, reject) => {
+    const img = new Image()
+    const cancel = timer(() => reject(new Error('the image took too long to decode')), READ_TIMEOUT_MS)
+
+    img.onload = () => {
+      cancel?.()
+      resolve(img)
+    }
+    img.onerror = () => {
+      cancel?.()
+      reject(new Error('the image could not be decoded'))
+    }
+    img.src = src
+  })
+}
+
+// The image drawn at full size and exported as WebP or JPG; a JPG gets a white backdrop first so
+// transparent areas come out white. The browser answers PNG for a type it cannot write, so the
+// caller checks the type it got.
+async function convertImage(dataUrl, type, quality) {
+  const img = await decodeImage(dataUrl)
+  const canvas = document.createElement('canvas')
+
+  canvas.width = img.naturalWidth
+  canvas.height = img.naturalHeight
+
+  const g = canvas.getContext('2d')
+
+  if (!g) {
+    return null
+  }
+
+  if (type === 'jpg') {
+    g.fillStyle = JPG_BACKDROP
+    g.fillRect(0, 0, canvas.width, canvas.height)
+  }
+
+  g.drawImage(img, 0, 0)
+
+  return new Promise(resolve => canvas.toBlob(blob => resolve(blob), DOWNLOAD_MIME[type], quality / 100))
+}
+
+// Bytes the page holds, saved under a name it chooses: a hidden link with a download name. The app
+// shows its save dialog for it.
+function clickDownloadLink(blob, name) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+
+  a.href = url
+  a.download = name
+  a.rel = 'noopener'
+  a.style.display = 'none'
+  document.body.appendChild(a)
+
+  try {
+    a.click()
+  } finally {
+    a.remove()
+    timer(() => URL.revokeObjectURL(url), 60000)
+  }
+}
+
+// One Download button press: { id, dataUrl, path, name, download } of an image whose run is `id`.
+async function saveImage(image) {
+  const settings = downloadStore.get()
+  const record = recordCache.get(image.id) ?? (await ensureRecord(image.id))
+  const { base } = downloadName(settings, nameValues(record ?? { id: image.id }))
+  const gateway = why => {
+    if (image.path && typeof image.download === 'function') {
+      startDownload(image, suggestedName(image.id, image.name))
+      notify('warning', `${why} The app saves it as ${image.name ?? 'output.png'}, without the name pattern and file type.`)
+    } else {
+      notify('error', `${why} The image could not be saved.`)
+    }
+  }
+
+  if (!image.dataUrl) {
+    gateway('The image data is not loaded.')
+
+    return
+  }
+
+  let blob
+
+  try {
+    blob = dataUrlBlob(image.dataUrl, 'image/png')
+
+    if (!blob) {
+      throw new Error('not a data URL')
+    }
+
+    if (settings.type !== 'png') {
+      const mime = DOWNLOAD_MIME[settings.type]
+      const converted = await convertImage(image.dataUrl, settings.type, settings.quality).catch(() => null)
+
+      if (converted && converted.type === mime) {
+        blob = converted
+      } else {
+        notify('warning', `This app could not write ${settings.type === 'jpg' ? 'JPG' : 'WebP'}, so the image is saved as the original PNG.`)
+      }
+    }
+  } catch {
+    gateway('The image data could not be read.')
+
+    return
+  }
+
+  try {
+    clickDownloadLink(blob, `${base}${MIME_EXT[blob.type] ?? '.png'}`)
+  } catch {
+    gateway('The download link failed.')
+  }
+}
+
+// --- restore ------------------------------------------------------------------------------------------
+
+// A recorded shape as a ratio id the shape picker offers (an old record's shape name as its ratio);
+// null when the picker has none.
+const pickerAspect = value => knownAspect(value)
+
+// One input of the record as an input-list item, from the detail view's read or a new one.
+async function restoreInput(runId, input, index) {
+  const name = inputName(input)
+  let item = S.detail.get()?.id === runId ? S.detail.get().inputs?.[index] : null
+
+  if (!item?.dataUrl) {
+    let file = null
+
+    try {
+      file = await rest(`/runs/${enc(runId)}/files/${enc(input.file)}`, { timeoutMs: READ_TIMEOUT_MS })
+    } catch {
+      // Named below.
+    }
+
+    if (!file?.data_url) {
+      throw new Error(`${name} could not be loaded`)
+    }
+
+    item = { dataUrl: file.data_url, bytes: file.bytes ?? input.bytes }
+  }
+
+  const type = /^data:([^;,]+)/.exec(item.dataUrl)?.[1] ?? input.mime ?? ''
+
+  return { key: nextKey(), name, type, bytes: finiteOrNull(item.bytes ?? input.bytes) ?? 0, dataUrl: item.dataUrl }
+}
+
+// Restore settings: the run's prompt, pickers and whole input list replace the form's, through the
+// same stores as typing and adding files. Every input is read first; one that fails changes nothing.
+async function restoreRun(runId) {
+  const detail = S.detail.get()
+
+  if (!detail || detail.id !== runId || !detail.record || detail.restoring) {
+    return
+  }
+
+  const record = detail.record
+  const entries = Array.isArray(record.inputs) ? record.inputs : []
+  const setRestoring = on => S.detail.set(prev => (prev?.id === runId ? { ...prev, restoring: on } : prev))
+  let items
+
+  setRestoring(true)
+
+  try {
+    items = await Promise.all(entries.map((input, index) => (input?.file ? restoreInput(runId, input, index) : null)))
+  } catch (error) {
+    setRestoring(false)
+    notify('warning', `Nothing was restored: ${error.message}.`)
+
+    return
+  }
+
+  const problems = []
+  const aspect = pickerAspect(record.aspect)
+  const quality = QUALITIES.some(q => q.id === record.quality) ? record.quality : null
+  const background = BACKGROUNDS.some(b => b.id === record.background) ? record.background : null
+
+  if (aspect === null) {
+    problems.push(`the shape ${record.aspect} is not in the picker, so the picker kept its value`)
+  }
+
+  if (quality === null) {
+    problems.push(`the quality ${record.quality} is not in the picker, so the picker kept its value`)
+  }
+
+  if (background === null) {
+    problems.push(`the background ${record.background} is not in the picker, so the picker kept its value`)
+  }
+
+  S.form.set(prev => ({
+    ...prev,
+    prompt: String(record.prompt ?? ''),
+    ...(aspect === null ? {} : { aspect }),
+    ...(quality === null ? {} : { quality }),
+    ...(background === null ? {} : { background })
+  }))
+  S.inputs.set(items.filter(Boolean).slice(0, MAX_INPUTS))
+  setRestoring(false)
+  notify(problems.length > 0 ? 'warning' : 'success', problems.length > 0 ? `Restored run ${runId}, but ${problems.join('; ')}.` : `Restored the settings of run ${runId}.`)
+}
+
+// --- JSON colours -------------------------------------------------------------------------------------
+
+const JSON_TOKEN = /\s+|"(?:[^"\\\u0000-\u001f]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}[\]:,]/y
+const jsonTokenCache = new Map()
+
+// The text cut into JSON tokens, with keys told apart from string values; null when the text is
+// not made of JSON tokens alone.
+function jsonTokens(text) {
+  if (jsonTokenCache.has(text)) {
+    return jsonTokenCache.get(text)
+  }
+
+  const out = []
+  let i = 0
+
+  while (i < text.length) {
+    JSON_TOKEN.lastIndex = i
+
+    const match = JSON_TOKEN.exec(text)
+
+    if (!match) {
+      return null
+    }
+
+    const s = match[0]
+    const kind = /^\s/.test(s) ? null : s[0] === '"' ? 'string' : /^[{}[\]:,]$/.test(s) ? 'punct' : /^[tfn]/.test(s) ? 'word' : 'number'
+
+    out.push({ kind, s })
+    i += s.length
+  }
+
+  for (let j = 0; j < out.length; j++) {
+    if (out[j].kind === 'string') {
+      let n = j + 1
+
+      while (out[n] && out[n].kind === null) {
+        n++
+      }
+
+      if (out[n]?.s === ':') {
+        out[j].kind = 'key'
+      }
+    }
+  }
+
+  if (jsonTokenCache.size > 200) {
+    jsonTokenCache.clear()
+  }
+
+  jsonTokenCache.set(text, out)
+
+  return out
+}
+
+// JSON drawn with colours from theme tones; the text stays the same character for character.
+function JsonText({ text }) {
+  const tokens = text.length > JSON_COLOUR_CAP ? null : jsonTokens(text)
+
+  if (!tokens) {
+    return text
+  }
+
+  return tokens.map((t, i) => (t.kind ? jsx('span', { className: `ig-j-${t.kind}`, children: t.s }, i) : t.s))
+}
+
+// The API output's lines, with the request line's JSON and each JSON reply in colour.
+function LogLines({ lines, run, now }) {
+  return lines.map((line, i) => {
+    const text = logText([line], run, now)
+    const from = Number.isInteger(line.jsonFrom) && line.jsonFrom <= text.length ? line.jsonFrom : -1
+
+    return jsxs(
+      'span',
+      {
+        children: [i > 0 ? '\n' : null, from < 0 ? text : text.slice(0, from), from < 0 ? null : jsx(JsonText, { text: text.slice(from) }, 'j')]
+      },
+      line.key ?? i
+    )
+  })
+}
+
+// --- download settings: the gear's popover and the settings page ---------------------------------------
+
+// Values for the live example: the newest finished run in the loaded history, its record once read.
+function useExampleValues() {
+  const history = useStore(S.history)
+  const newest = history.items.find(item => item.state === 'done') ?? null
+  const [record, setRecord] = useState(() => (newest ? recordCache.get(newest.id) ?? null : null))
+
+  useEffect(() => {
+    let live = true
+
+    if (!newest) {
+      setRecord(null)
+
+      return undefined
+    }
+
+    setRecord(recordCache.get(newest.id) ?? null)
+
+    if (!recordCache.has(newest.id)) {
+      void ensureRecord(newest.id).then(r => live && setRecord(r))
+    }
+
+    return () => {
+      live = false
+    }
+  }, [newest?.id])
+
+  return newest ? nameValues(record?.id === newest.id ? record : newest) : SAMPLE_VALUES
+}
+
+function QualityField({ settings }) {
+  const [text, setText] = useState(String(settings.quality))
+
+  useEffect(() => setText(String(settings.quality)), [settings.quality])
+
+  return jsx(Input, {
+    type: 'number',
+    min: 1,
+    max: 100,
+    step: 1,
+    inputMode: 'numeric',
+    size: 'sm',
+    className: 'ig-dl-quality',
+    value: text,
+    disabled: settings.type === 'png',
+    'aria-label': 'Quality',
+    'data-ig': 'download-quality',
+    onChange: event => {
+      const value = event.target.value
+      const n = Number(value)
+
+      setText(value)
+
+      if (value !== '' && Number.isInteger(n) && n >= 1 && n <= 100) {
+        setDownload({ quality: n })
+      }
+    },
+    onBlur: () => setText(String(downloadStore.get().quality))
+  })
+}
+
+function DownloadFields() {
+  const settings = useStore(downloadStore)
+  const values = useExampleValues()
+  const { base, unknown } = downloadName(settings, values)
+  const example = `${base}${MIME_EXT[DOWNLOAD_MIME[settings.type]]}`
+
+  return jsxs('div', {
+    className: 'ig-dl',
+    'data-ig': 'download-settings',
+    children: [
+      jsxs(
+        'label',
+        {
+          className: 'ig-dl-field',
+          children: [
+            jsx('span', { className: 'ig-dl-label', children: 'File name' }, 'l'),
+            jsx(
+              Input,
+              {
+                size: 'sm',
+                value: settings.pattern,
+                placeholder: DEFAULT_PATTERN,
+                spellCheck: false,
+                'aria-label': 'File name pattern',
+                'data-ig': 'download-pattern',
+                onChange: event => setDownload({ pattern: event.target.value })
+              },
+              'i'
+            )
+          ]
+        },
+        'pattern'
+      ),
+      jsx(Tip, { label: 'The name the next download gets, from the newest finished run', children: jsx('div', { className: 'ig-dl-example', tabIndex: 0, 'data-ig': 'download-example', children: example }) }, 'example'),
+      unknown.length > 0 ? jsx('div', { className: 'ig-dl-note', 'data-ig': 'download-unknown', children: `Not a known code, kept as typed: ${unknown.join(' ')}` }, 'unknown') : null,
+      jsx('div', { className: 'ig-dl-help', children: PATTERN_HELP.split(/(%\{\w+\}|%[A-Za-z%])/).map((part, i) => (i % 2 ? jsx('span', { className: 'ig-dl-code', children: part }, i) : part)) }, 'help'),
+      jsxs(
+        'div',
+        {
+          className: 'ig-dl-row',
+          children: [
+            jsx('span', { className: 'ig-dl-label', children: 'File type' }, 'l'),
+            jsx('div', { 'data-ig': 'download-type', children: jsx(SegmentedControl, { options: DOWNLOAD_TYPES, value: settings.type, onChange: type => setDownload({ type }) }) }, 'c')
+          ]
+        },
+        'type'
+      ),
+      jsxs(
+        'div',
+        {
+          className: 'ig-dl-row',
+          children: [
+            jsx('span', { className: 'ig-dl-label', children: 'Quality' }, 'l'),
+            jsx(QualityField, { settings }, 'c'),
+            jsx('span', { className: 'ig-dl-hint', children: settings.type === 'png' ? 'WebP and JPG only, 1 to 100' : '1 to 100' }, 'h')
+          ]
+        },
+        'quality'
+      )
+    ]
+  })
+}
+
+// The gear just left of the Hide section bars toggle: the download settings in a popover.
+function DownloadGear() {
+  const [open, setOpen] = useState(false)
+
+  return jsx('div', {
+    className: 'ig-gear',
+    children: jsxs(Popover, {
+      open,
+      onOpenChange: setOpen,
+      children: [
+        jsx(
+          Tip,
+          {
+            label: 'Download settings',
+            children: jsx(PopoverTrigger, {
+              asChild: true,
+              children: jsx(Button, {
+                type: 'button',
+                variant: 'ghost',
+                size: 'icon-xs',
+                className: 'ig-bars-toggle-button',
+                'aria-label': 'Download settings',
+                'data-ig': 'download-gear',
+                children: jsx(Icon, { name: 'gear' })
+              })
+            })
+          },
+          't'
+        ),
+        jsx(
+          PopoverContent,
+          {
+            side: 'top',
+            align: 'end',
+            className: 'ig-dl-popover',
+            style: { width: 'min(360px, 90vw)' },
+            'data-ig': 'download-popover',
+            children: jsx(DownloadFields, {})
+          },
+          'c'
+        )
+      ]
+    })
+  })
+}
+
+// The detail view's Request body, Reply headers and JSON reply: icon, name and a caret. Each starts
+// open when the dialog opens; a collapsed block keeps its content in the page, hidden.
+function NamedBlock({ icon, label, children }) {
+  const [open, setOpen] = useState(true)
+
+  return jsxs('div', {
+    className: 'ig-block',
+    'data-ig': 'detail-block',
+    'data-block': label,
+    children: [
+      jsx(
+        'div',
+        {
+          className: 'ig-block-head',
+          children: jsxs('button', {
+            type: 'button',
+            className: 'ig-block-toggle',
+            'aria-expanded': open,
+            'data-ig': 'detail-block-toggle',
+            onClick: () => setOpen(was => !was),
+            children: [
+              jsx(DisclosureCaret, { open }, 'c'),
+              jsx(Icon, { name: icon }, 'i'),
+              jsx('span', { className: 'ig-block-name', 'data-ig': 'detail-block-name', children: label }, 'n')
+            ]
+          })
+        },
+        'h'
+      ),
+      jsx('div', { className: 'ig-block-body', hidden: !open, 'data-ig': 'detail-block-body', children }, 'b')
+    ]
+  })
+}
+
+function RestoreButton({ detail }) {
+  return jsx(Tip, {
+    label: "Put this run's prompt, shape, quality, background and input images back into the form",
+    children: jsx(Button, {
+      type: 'button',
+      variant: 'secondary',
+      size: 'sm',
+      'data-ig': 'detail-restore',
+      disabled: Boolean(detail.restoring),
+      onClick: () => void restoreRun(detail.id),
+      children: [detail.restoring ? jsx(GlyphSpinner, { ariaLabel: 'Restoring' }, 's') : jsx(Icon, { name: 'history' }, 'i'), 'Restore settings']
+    })
+  })
+}
+
 function fieldValue(value) {
   if (value === null || value === undefined) {
     return 'null'
@@ -1903,11 +2628,12 @@ function DetailBody({ detail }) {
                     variant: 'secondary',
                     size: 'sm',
                     'data-ig': 'detail-download',
-                    disabled: !image?.path,
-                    onClick: () => startDownload(image, suggestedName(record.id, image?.name)),
+                    disabled: !image?.dataUrl && !image?.path,
+                    onClick: () => void saveImage({ ...image, id: record.id }),
                     children: [jsx(Icon, { name: 'cloud-download' }, 'i'), 'Download']
                   }),
-                  jsx(CopyButton, { text: String(record.prompt ?? ''), appearance: 'icon', label: 'Copy the prompt' })
+                  jsx(CopyButton, { text: String(record.prompt ?? ''), appearance: 'icon', label: 'Copy the prompt' }),
+                  jsx(RestoreButton, { detail })
                 ]
               }),
               (detail.inputs ?? []).some(Boolean)
@@ -1933,18 +2659,18 @@ function DetailBody({ detail }) {
               className: 'ig-fields',
               children: fields.flatMap(([key, value]) => [
                 jsx('span', { className: 'ig-field-key', children: key }, `k-${key}`),
-                jsx('span', { className: 'ig-field-val', children: fieldValue(value) }, `v-${key}`)
+                jsx('span', { className: 'ig-field-val', children: value !== null && typeof value === 'object' ? jsx(JsonText, { text: fieldValue(value) }) : fieldValue(value) }, `v-${key}`)
               ])
             })
           })
         ]
       }),
-      jsx(DetailBlock, {
+      jsx(NamedBlock, {
         icon: 'arrow-up',
         label: 'Request body',
-        children: jsx(LogView, { className: 'ig-pre', children: prettyJson(record.request_body) })
+        children: jsx(LogView, { className: 'ig-pre', children: jsx(JsonText, { text: prettyJson(record.request_body) }) })
       }),
-      jsx(DetailBlock, {
+      jsx(NamedBlock, {
         icon: 'list-unordered',
         label: 'Reply headers',
         children: jsx(LogView, {
@@ -1952,10 +2678,10 @@ function DetailBody({ detail }) {
           children: headers.length > 0 ? headers.map(pair => (Array.isArray(pair) ? `${pair[0]}: ${pair[1] ?? ''}` : String(pair))).join('\n') : 'no reply headers'
         })
       }),
-      jsx(DetailBlock, {
+      jsx(NamedBlock, {
         icon: 'json',
         label: 'JSON reply',
-        children: jsx(LogView, { className: 'ig-pre', children: record.reply_json === null || record.reply_json === undefined ? 'null' : prettyJson(record.reply_json) })
+        children: jsx(LogView, { className: 'ig-pre', children: jsx(JsonText, { text: record.reply_json === null || record.reply_json === undefined ? 'null' : prettyJson(record.reply_json) }) })
       })
     ]
   })
@@ -1983,7 +2709,7 @@ function DetailDialog() {
           'aria-describedby': undefined,
           children: [
             jsx(DialogTitle, { className: 'ig-detail-title', children: `Run ${detail.id}` }),
-            jsx(DetailBody, { detail })
+            jsx(DetailBody, { detail }, detail.id)
           ]
         })
       : null
@@ -2192,15 +2918,33 @@ function BarsToggle() {
   })
 }
 
-// Settings → Plugins → Image Gen: one switch, the same setting as the tab's toggle.
+// Settings → Plugins → Image Gen: the same settings as the page's toggle and its gear.
 function SettingsPage() {
   const { hideBars } = useStore(S.prefs)
 
-  return jsx(ToggleRow, {
-    checked: hideBars,
-    label: HIDE_BARS_LABEL,
-    description: HIDE_BARS_DESCRIPTION,
-    onChange: on => setHideBars(on)
+  return jsxs('div', {
+    children: [
+      jsx(
+        ToggleRow,
+        {
+          checked: hideBars,
+          label: HIDE_BARS_LABEL,
+          description: HIDE_BARS_DESCRIPTION,
+          onChange: on => setHideBars(on)
+        },
+        'bars'
+      ),
+      jsx(
+        ListRow,
+        {
+          wide: true,
+          title: 'Downloads',
+          description: "How the Download buttons name and save an image. The gear in the Image Gen page's bottom-right corner opens the same settings.",
+          below: jsx('div', { className: 'ig-dl-page', children: jsx(DownloadFields, {}) })
+        },
+        'download'
+      )
+    ]
   })
 }
 
@@ -2370,6 +3114,7 @@ function ImageGenView() {
         },
         'root'
       ),
+      jsx(DownloadGear, {}, 'gear'),
       jsx(BarsToggle, {}, 'toggle')
     ]
   })
@@ -2471,6 +3216,28 @@ const CSS = `
 .ig-block{display:flex;flex-direction:column;gap:4px;min-width:0}
 .ig-block-head{display:flex;align-items:center;gap:6px;color:var(--ui-text-tertiary)}
 .ig-block-icon{display:inline-flex;border-radius:3px}
+.ig-gear{position:absolute;right:42px;bottom:10px;z-index:6}
+.ig-block-toggle{display:inline-flex;align-items:center;gap:5px;height:22px;padding:0 6px 0 2px;border:0;border-radius:4px;background:transparent;color:var(--ui-text-secondary);font:inherit;font-size:12px;font-weight:500;cursor:pointer}
+.ig-block-toggle:hover{background:var(--ui-control-hover-background);color:var(--ui-text-primary)}
+.ig-block-toggle:focus-visible,.ig-dl-example:focus-visible{outline:2px solid var(--ui-accent);outline-offset:1px}
+.ig-block-body[hidden]{display:none}
+.ig-j-key{color:var(--ui-accent)}
+.ig-j-string{color:var(--ui-success,var(--ui-green))}
+.ig-j-number{color:var(--ui-status-warning)}
+.ig-j-word{color:var(--dt-destructive)}
+.ig-j-punct{color:var(--ui-text-tertiary)}
+.ig-dl{display:flex;flex-direction:column;gap:8px;font-size:12px;color:var(--ui-text-primary)}
+.ig-dl-field{display:flex;flex-direction:column;gap:4px}
+.ig-dl-label{font-size:11.5px;font-weight:500;color:var(--ui-text-secondary)}
+.ig-dl-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ig-dl-row>.ig-dl-label{min-width:56px}
+.ig-dl-example{font-family:var(--font-mono);font-size:11.5px;padding:4px 6px;border-radius:4px;background:var(--ui-bg-tertiary);overflow-wrap:anywhere;user-select:text}
+.ig-dl-note{font-size:11.5px;color:var(--ui-status-warning)}
+.ig-dl-help{font-size:11px;line-height:1.45;color:var(--ui-text-tertiary)}
+.ig-dl-code{white-space:nowrap;font-family:var(--font-mono);color:var(--ui-text-secondary)}
+.ig-dl-quality{width:72px}
+.ig-dl-hint{font-size:11px;color:var(--ui-text-tertiary)}
+.ig-dl-page{margin-top:10px;max-width:560px}
 .ig-fields{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:3px 12px;align-content:start}
 .ig-field-key{color:var(--ui-text-tertiary);font-family:var(--font-mono);font-size:11px}
 .ig-field-val{font-family:var(--font-mono);font-size:11px;overflow-wrap:anywhere;user-select:text}
@@ -2509,6 +3276,10 @@ export default {
     const stopKeeping = keepForm()
     stopKeepingForm = stopKeeping
     installStyle(ctx)
+
+    // The download settings (name pattern, file type, quality) and this session's run records.
+    downloadStore.set(normalizeDownload(storageGet(STORAGE_DOWNLOAD, null)))
+    recordCache.clear()
 
     // Settings → Plugins → Image Gen. `?.` keeps the plugin loading on hosts without settings pages.
     const removeSettingsPage = ctx.registerSettingsPage?.({

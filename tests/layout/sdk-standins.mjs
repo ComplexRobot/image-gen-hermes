@@ -491,10 +491,29 @@ export function ConfirmDialog({ open, onOpenChange, title, description, confirmL
 }
 
 const menuClass = 'absolute z-50 mt-1 min-w-32 rounded-[4px] bg-popover p-1 text-popover-foreground shadow-md'
-const PopoverParts = makeDisclosure('Popover', menuClass)
+// The default variant of components/ui/popover.tsx. The real content is placed by Radix beside its
+// trigger; here `side`, `align` and `sideOffset` place it with inline offsets from the trigger.
+const popoverClass =
+  'absolute z-50 w-72 rounded-lg p-2 border border-(--ui-stroke-secondary) bg-(--popover-surface) text-popover-foreground backdrop-blur-md [--popover-surface:color-mix(in_srgb,var(--ui-bg-elevated)_92%,transparent)]'
+const PopoverParts = makeDisclosure('Popover', popoverClass)
 export const Popover = ({ children, ...p }) => jsx(PopoverParts.Root, { ...p, children: jsx('span', { className: 'relative inline-flex', children }) })
 export const PopoverTrigger = PopoverParts.Trigger
-export const PopoverContent = PopoverParts.Content
+export function PopoverContent({ side = 'bottom', align = 'center', sideOffset = 6, style, ...props }) {
+  const gap = `calc(100% + ${sideOffset}px)`
+  const place = {
+    ...(side === 'top' ? { bottom: gap } : side === 'left' ? { right: gap } : side === 'right' ? { left: gap } : { top: gap }),
+    ...(side === 'top' || side === 'bottom'
+      ? align === 'end'
+        ? { right: 0 }
+        : align === 'start'
+          ? { left: 0 }
+          : { left: '50%', transform: 'translateX(-50%)' }
+      : align === 'end'
+        ? { bottom: 0 }
+        : { top: 0 })
+  }
+  return jsx(PopoverParts.Content, { 'data-slot': 'popover-content', 'data-side': side, ...props, style: { ...place, ...style } })
+}
 const DropdownParts = makeDisclosure('DropdownMenu', menuClass)
 export const DropdownMenu = ({ children, ...p }) => jsx(DropdownParts.Root, { ...p, children: jsx('span', { className: 'relative inline-flex', children }) })
 export const DropdownMenuTrigger = DropdownParts.Trigger

@@ -273,9 +273,10 @@ export function cannedState(now = new Date()) {
   // 2. done edit with two inputs, portrait, transparent
   const d1 = at(95)
   const id1 = runId(d1)
+  // `name`: the original file name the tab sent, kept by the backend (Shared contract, Record, inputs).
   const inputs1 = [
-    { file: 'input-1.png', bytes: in1.bytes, mime: 'image/png' },
-    { file: 'input-2.png', bytes: in2.bytes, mime: 'image/png' }
+    { file: 'input-1.png', bytes: in1.bytes, mime: 'image/png', name: 'character sheet.png' },
+    { file: 'input-2.png', bytes: in2.bytes, mime: 'image/png', name: 'pose reference.png' }
   ]
   files.set(`${id1}/input-1.png`, { data_url: in1.dataUrl, bytes: in1.bytes })
   files.set(`${id1}/input-2.png`, { data_url: in2.dataUrl, bytes: in2.bytes })
@@ -501,6 +502,10 @@ class HttpError extends Error {
   }
 }
 
+// The record keeps each input's name as sent, with control characters removed and cut at 255
+// characters; an empty name is left out of the entry.
+const cleanInputName = name => (typeof name === 'string' ? name.replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 255) : '')
+
 // mode 'manual': a run stays `running` until release(id, 'done' | 'failed').
 // mode 'auto':   a run ends by itself after `autoMs` (done, or failed for a prompt containing "fail").
 // newestDone: leave out the newest canned run (a failed one), so the newest saved run is done.
@@ -536,7 +541,10 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
       const ext = m[1].split('/')[1].replace('jpeg', 'jpg')
       const bytes = Math.floor((m[2].length * 3) / 4)
       state.files.set(`${id}/input-${i + 1}.${ext}`, { data_url: img.data_url, bytes })
-      return { file: `input-${i + 1}.${ext}`, bytes, mime: m[1] }
+      const entry = { file: `input-${i + 1}.${ext}`, bytes, mime: m[1] }
+      const name = cleanInputName(img.name)
+      if (name) entry.name = name
+      return entry
     })
     const base = {
       id,

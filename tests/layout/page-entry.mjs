@@ -726,6 +726,33 @@ H.dropFiles = async files => {
   return 'dropped'
 }
 
+// Downloads the view starts itself: a click on a link with a download name. The page records the
+// name and the link's address and cancels the click, so no file is written.
+H.saved = []
+document.addEventListener(
+  'click',
+  e => {
+    const a = e.target?.closest?.('a[download]')
+    if (!a) return
+    e.preventDefault()
+    H.saved.push({ name: a.getAttribute('download'), href: a.href })
+  },
+  true
+)
+// The bytes of saved download `i` (negative counts from the end): type, size, pixel size and the
+// RGBA of the pixel at x, y after decoding.
+H.decodeSaved = async (i, x = 0, y = 0) => {
+  const s = H.saved.at(i)
+  if (!s) return null
+  const blob = await (await fetch(s.href)).blob()
+  const head = [...new Uint8Array(await blob.slice(0, 12).arrayBuffer())]
+  const bmp = await createImageBitmap(blob)
+  const c = new OffscreenCanvas(bmp.width, bmp.height)
+  const g = c.getContext('2d')
+  g.drawImage(bmp, 0, 0)
+  return { name: s.name, type: blob.type, bytes: blob.size, head, width: bmp.width, height: bmp.height, pixel: [...g.getImageData(x, y, 1, 1).data] }
+}
+
 // ---------------------------------------------------------------------------------------------
 
 createRoot(document.getElementById('root')).render(jsx(Shell, {}))
