@@ -16,6 +16,9 @@ Run, from the repository root:
 The plugin file is the first argument, else `IMAGE_GEN_PLUGIN`, else `desktop/plugin.js` in this
 repository. Exit code 0 when every check passes, 1 otherwise.
 
+The pull request workflow `.github/workflows/tests.yml` runs the same command with
+`HERMES_DESKTOP_SRC` pointing at a checkout of the Hermes repo at the commit installed on the VPS.
+
 What it checks:
 
 - Every import is one the app's loader allows, and every name imported from

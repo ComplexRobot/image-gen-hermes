@@ -8,9 +8,15 @@ stand-ins in `sdk-standins.mjs` that copy the class strings of `components/ui`. 
 (a done run, a failed run, a running run, a quota) that use every record field.
 
 It drives headless Chromium (`chromium_headless_shell-1254`, or `--browser chrome` for
-`chromium-1254`) over the DevTools pipe with real mouse, keyboard and file input, waits for each
-scenario's state, and saves one screenshot per scenario. Chromium and every process it spawned
-are killed at the end.
+`chromium-1254`, both in this VPS's Playwright cache) over the DevTools pipe with real mouse,
+keyboard and file input, waits for each scenario's state, and saves one screenshot per scenario.
+Chromium and every process it spawned are killed at the end.
+
+Two environment variables move it off this VPS, as the pull request workflow
+`.github/workflows/tests.yml` does: `HERMES_DESKTOP_SRC` names the Hermes desktop source folder
+(default `/usr/local/lib/hermes-agent/apps/desktop/src`; the theme is read from
+`../../shared/src/theme-presets.ts` beside it), and `IMAGE_GEN_CHROMIUM` names the Chromium binary,
+which then replaces the one `--browser` picks.
 
 One-time install, from the repository root:
 

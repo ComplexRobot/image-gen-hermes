@@ -1,0 +1,134 @@
+name: tests
+
+# Every pull request to main runs the plugin's three suites: the backend suite, the desktop load
+# test and the layout test. On the VPS the same commands read the installed Hermes in
+# /usr/local/lib/hermes-agent and this VPS's Playwright Chromium; here they read a checkout of the
+# public Hermes repo at the commit installed on the VPS and a Chromium installed by the pinned
+# Playwright, through HERMES_AGENT_SRC, HERMES_DESKTOP_SRC and IMAGE_GEN_CHROMIUM.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # git -C /usr/local/lib/hermes-agent rev-parse HEAD on the VPS (origin NousResearch/hermes-agent).
+  HERMES_AGENT_REPO: NousResearch/hermes-agent
+  HERMES_AGENT_COMMIT: 7cb8b8e3282fdf5d597bce00450a9675a0a22956
+
+defaults:
+  run:
+    shell: bash
+    working-directory: plugin
+
+jobs:
+  backend:
+    name: backend suite
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugin
+          persist-credentials: false
+      - name: Check out Hermes at the VPS's commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.HERMES_AGENT_REPO }}
+          ref: ${{ env.HERMES_AGENT_COMMIT }}
+          path: hermes-agent
+          persist-credentials: false
+      - name: Set up Python 3.14.9, the version Hermes bundles on the VPS
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14.9'
+      - name: Install the pinned packages into a virtual environment
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --disable-pip-version-check --no-deps -r tests/requirements-backend.txt
+          "$RUNNER_TEMP/venv/bin/python" -m pip check
+          "$RUNNER_TEMP/venv/bin/python" -VV
+      - name: Run the backend suite
+        env:
+          HERMES_AGENT_SRC: ${{ github.workspace }}/hermes-agent
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" -B -I -m unittest discover -s tests/backend -p '*_test.py'
+
+  desktop-load:
+    name: desktop load test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugin
+          persist-credentials: false
+      - name: Check out Hermes at the VPS's commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.HERMES_AGENT_REPO }}
+          ref: ${{ env.HERMES_AGENT_COMMIT }}
+          path: hermes-agent
+          persist-credentials: false
+      - name: Set up Node 22.22.2, the version on the VPS
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.22.2'
+      - name: Install the pinned npm packages
+        run: npm ci --prefix tests
+      - name: Run the desktop load test
+        env:
+          HERMES_DESKTOP_SRC: ${{ github.workspace }}/hermes-agent/apps/desktop/src
+        run: node tests/desktop_smoke/smoke.mjs
+
+  layout:
+    name: layout test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out the plugin
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugin
+          persist-credentials: false
+      - name: Check out Hermes at the VPS's commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.HERMES_AGENT_REPO }}
+          ref: ${{ env.HERMES_AGENT_COMMIT }}
+          path: hermes-agent
+          persist-credentials: false
+      - name: Set up Node 22.22.2, the version on the VPS
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22.22.2'
+      - name: Install the pinned npm packages
+        run: npm ci --prefix tests
+      - name: Install Chromium headless shell with Playwright 1.65.0, the build on the VPS
+        env:
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/ms-playwright
+        run: |
+          npx --yes playwright@1.65.0 install --with-deps chromium-headless-shell
+          mapfile -t found < <(find "$PLAYWRIGHT_BROWSERS_PATH" -type f -name chrome-headless-shell -perm -u+x)
+          if [ "${#found[@]}" -ne 1 ]; then
+            echo "::error title=Chromium::expected one chrome-headless-shell binary, found ${#found[@]}: ${found[*]}"
+            exit 1
+          fi
+          "${found[0]}" --version
+          echo "IMAGE_GEN_CHROMIUM=${found[0]}" >> "$GITHUB_ENV"
+      - name: Run the layout test
+        id: layout
+        env:
+          HERMES_DESKTOP_SRC: ${{ github.workspace }}/hermes-agent/apps/desktop/src
+        run: node tests/layout/shoot.mjs --out "$RUNNER_TEMP/layout-out"
+      - name: Upload the layout screenshots
+        if: failure() && steps.layout.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: layout-screenshots
+          path: ${{ runner.temp }}/layout-out
+          if-no-files-found: error

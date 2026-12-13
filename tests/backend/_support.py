@@ -24,7 +24,8 @@ import time
 import unittest
 from pathlib import Path
 
-HERMES_SRC = "/usr/local/lib/hermes-agent"
+# The Hermes source folder: the installed Hermes on the VPS, or a checkout of the same commit (CI).
+HERMES_SRC = os.environ.get("HERMES_AGENT_SRC") or "/usr/local/lib/hermes-agent"
 REPO = Path(__file__).resolve().parents[2]
 PLUGIN_API = REPO / "dashboard" / "plugin_api.py"
 PREFIX = "/api/plugins/image-gen"

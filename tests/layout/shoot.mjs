@@ -44,6 +44,8 @@ for (let i = 0; i < argv.length; i++) {
   } else positional.push(a)
 }
 const pluginPath = path.resolve(positional[0] || process.env.IMAGE_GEN_PLUGIN || path.join(TESTS, '../desktop/plugin.js'))
+// The Chromium binary: IMAGE_GEN_CHROMIUM when set (CI), else this VPS's Playwright cache.
+const browserBin = process.env.IMAGE_GEN_CHROMIUM || BROWSERS[opt.browser]
 const outRoot = path.resolve(opt.out === 'tests/layout/out' ? path.join(HERE, 'out') : opt.out)
 const pad = n => String(n).padStart(2, '0')
 const now = new Date()
@@ -241,8 +243,10 @@ async function buildPage(surface) {
 // DevTools over --remote-debugging-pipe
 
 function startBrowser(reuseDir = null) {
-  const bin = BROWSERS[opt.browser]
-  if (!bin || !fs.existsSync(bin)) throw new Error(`no Chromium binary for --browser ${opt.browser} at ${bin}`)
+  // IMAGE_GEN_CHROMIUM names the binary on a machine without this VPS's Playwright cache (CI).
+  const bin = browserBin
+  const from = process.env.IMAGE_GEN_CHROMIUM ? 'IMAGE_GEN_CHROMIUM' : `--browser ${opt.browser}`
+  if (!bin || !fs.existsSync(bin)) throw new Error(`no Chromium binary for ${from} at ${bin}`)
   // A restart passes the same profile folder back in, so the page's localStorage is the one the
   // last Chromium wrote to disk.
   userDataDir = reuseDir || fs.mkdtempSync(path.join(os.tmpdir(), 'image-gen-layout-chrome-'))
@@ -953,7 +957,7 @@ function scenarios(ctx) {
 
 // ---------------------------------------------------------------------------------------------
 
-const report = { plugin: pluginPath, runDir, browser: BROWSERS[opt.browser], theme: opt.theme, viewport: `1440x${opt.height}`, scenarios: [], problems: [] }
+const report = { plugin: pluginPath, runDir, browser: browserBin, theme: opt.theme, viewport: `1440x${opt.height}`, scenarios: [], problems: [] }
 const writeReport = () => {
   fs.writeFileSync(path.join(runDir, 'report.json'), JSON.stringify(report, null, 2))
   const lines = [`plugin ${pluginPath}`, `viewport ${report.viewport}, theme ${opt.theme}, ${path.basename(report.browser)}`, '']
