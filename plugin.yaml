@@ -10,7 +10,7 @@ description: >
   under <HERMES_HOME>/plugin-data/image-gen/runs. Network calls go only to the Codex
   images endpoint when the user presses Generate. No tools, hooks or telemetry; the
   backend lives in dashboard/plugin_api.py and the UI in desktop/plugin.js.
-license: MIT
+license: AGPL-3.0
 tags: [desktop, image, codex, gpt-image-2]
 provides_tools: []
 provides_hooks: []
