@@ -135,6 +135,27 @@ def success_json(png: bytes, size: str = "1536x1024", quality: str = "low") -> d
     }
 
 
+def write_record(runs_dir: Path, run_id: str, **over) -> dict:
+    """Save a finished run's folder straight to disk, as an earlier dashboard would have left it."""
+    stamp = run_id[:15]
+    created = (f"{stamp[0:4]}-{stamp[4:6]}-{stamp[6:8]}T{stamp[9:11]}:{stamp[11:13]}:{stamp[13:15]}-08:00")
+    record = {
+        "id": run_id, "created_at": created, "prompt": f"prompt of {run_id}", "aspect": "square",
+        "quality": "high", "background": "opaque", "requested_size": "1024x1024",
+        "endpoint": "images/generations", "inputs": [],
+        "request_body": {"prompt": f"prompt of {run_id}", "model": "gpt-image-2", "n": 1, "quality": "high",
+                         "size": "1024x1024", "background": "opaque"},
+        "state": "done", "http_status": 200, "duration_s": 9.1, "reply_headers": [], "reply_json": None,
+        "error": None, "request_id": None, "output": None,
+        "reported": {"size": None, "quality": None, "background": None, "model": None}, "quota": None,
+    }
+    record.update(over)
+    folder = runs_dir / run_id
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "record.json").write_text(json.dumps(record), encoding="utf-8")
+    return record
+
+
 class FakeCodex:
     """An httpx MockTransport stand-in for the Codex images endpoint.
 

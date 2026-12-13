@@ -6,9 +6,15 @@ image provider does, and keeps every run on disk under ``<Hermes home>/plugin-da
 Routes (every body and reply is JSON):
 - ``POST /runs`` starts a run and answers at once; the call itself runs in a worker thread.
 - ``GET /runs/{id}`` reports ``running``, or the saved record once the run has ended.
-- ``GET /history`` lists the saved records, newest first.
+- ``GET /history?limit=&before=`` lists one page of the saved records, newest first, as
+  ``{items, next_before}``.
 - ``GET /runs/{id}/files/{name}`` returns one image of a run as a data URL plus its path on disk.
 - ``GET /quota`` returns the quota of the newest record that has one.
+
+A run survives a restart of the dashboard and a fresh load of this module (``hermes plugins update``):
+its record is saved as failed when it starts and overwritten when it ends, and the one-run guard is a
+flock on ``runs/.run.lock``, which a fresh module load cannot reset and the kernel drops when the
+holding process dies.
 
 The token comes from Hermes's Codex resolver and the headers from Hermes's Codex header helper. Neither the
 token nor any request header is logged, stored or returned. Reply headers are stored with each
@@ -35,7 +41,12 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+
+try:
+    import fcntl
+except ImportError:  # no flock (Windows): the guard falls back to this module's memory alone
+    fcntl = None
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +63,14 @@ EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "imag
 FILE_MIMES = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "image/webp"}
 THUMB_EDGE = 256
 MAX_ERROR_CHARS = 2000
+HISTORY_LIMIT = 20
+HISTORY_MAX_LIMIT = 100
+LOCK_NAME = ".run.lock"
+STOPPED_ERROR = "The dashboard stopped before this run ended, so its reply was not saved."
+BUSY_ERROR = "Another run is still going; wait for it to end"
+_LOCK_WAIT_S = 0.25  # steps over a reader's momentary shared lock; never long enough to wait out a run
 _ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}$")
+_LIMIT_RE = re.compile(r"[0-9]{1,3}")
 _FILE_RE = re.compile(r"^(output\.png|thumb\.png|input-[1-9]\d?\.(png|jpg|gif|webp))$")
 _B64_RE = re.compile(r"^[A-Za-z0-9+/\r\n]+={0,2}$")
 _LONG_B64 = 512
@@ -60,6 +78,7 @@ _LONG_B64 = 512
 # Test seams: the tests swap these for a fake credential and an httpx MockTransport.
 _http_transport = None
 
+# In-process guard and state of this module load. The file lock below is the guard that outlives it.
 _run_lock = threading.Lock()
 _running: dict[str, dict] = {}
 _running_guard = threading.Lock()
@@ -143,6 +162,103 @@ def _all_records(root: Path) -> list[dict]:
 def _file_data_url(path: Path) -> str:
     mime = FILE_MIMES.get(path.suffix.lstrip(".").lower(), "application/octet-stream")
     return f"data:{mime};base64,{base64.b64encode(path.read_bytes()).decode('ascii')}"
+
+
+# --- the one-run guard -----------------------------------------------------------------------------
+#
+# An exclusive flock(2) on ``runs/.run.lock``, taken by POST /runs and held by the run's worker thread
+# until the run's final record is saved. While held, the file names the run. flock belongs to the open
+# file, so a fresh load of this module, which opens the file anew, cannot take it while an older load's
+# worker holds it, and neither can another process serving the same runs folder. The kernel drops the
+# flock when the holding process ends, however it ends, so a lock left by a dead process is one that
+# nobody holds: a non-blocking flock gets it at once. The file and its text may stay on disk after a
+# crash; without the flock they mean nothing. The descriptor is opened close-on-exec (Python's default),
+# so a child program never inherits the lock.
+
+class _RunLock:
+    def __init__(self, fd: Optional[int]):
+        self.fd = fd
+
+    def name_run(self, run_id: str) -> None:
+        if self.fd is None:
+            return
+        data = json.dumps({"run_id": run_id, "pid": os.getpid()}).encode("utf-8")
+        os.pwrite(self.fd, data, 0)
+        os.ftruncate(self.fd, len(data))
+
+    def release(self) -> None:
+        fd, self.fd = self.fd, None
+        if fd is None:
+            return
+        try:
+            os.ftruncate(fd, 0)
+        except OSError:
+            pass
+        finally:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def _take_run_lock(root: Path) -> Optional[_RunLock]:
+    """The guard for ``root``, or None when a live run holds it."""
+    if fcntl is None:
+        return _RunLock(None)
+    fd = os.open(root / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o644)
+    deadline = time.monotonic() + _LOCK_WAIT_S
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return _RunLock(fd)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    return None
+                time.sleep(0.02)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _live_run_id(root: Path) -> Optional[str]:
+    """The id of the run a live process holds the guard for, or None. Reads only; takes no guard."""
+    if fcntl is None:
+        return None
+    try:
+        fd = os.open(root / LOCK_NAME, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        text = os.read(fd, 4096)
+        if not text.strip():
+            return None
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            pass  # held: the run it names is going
+        else:
+            return None  # nobody holds it: the text was left by a process that died
+        try:
+            run_id = json.loads(text).get("run_id")
+        except (ValueError, AttributeError):
+            return None
+        return run_id if isinstance(run_id, str) and _ID_RE.match(run_id) else None
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def _running_ids(root: Path) -> set[str]:
+    """Ids of runs still going: this module load's own, plus the one any live holder of the guard names."""
+    with _running_guard:
+        ids = {run_id for run_id, entry in _running.items() if entry.get("record") is None}
+    live = _live_run_id(root)
+    if live:
+        ids.add(live)
+    return ids
 
 
 # --- input checks ----------------------------------------------------------------------------------
@@ -422,7 +538,8 @@ def _execute(record: dict, folder: Path, body: dict) -> None:
     record["state"] = "done"
 
 
-def _worker(record: dict, folder: Path, body: dict) -> None:
+def _worker(record: dict, folder: Path, body: dict, held: _RunLock) -> None:
+    saved = False
     try:
         try:
             _execute(record, folder, body)
@@ -435,16 +552,22 @@ def _worker(record: dict, folder: Path, body: dict) -> None:
             record["state"] = "failed"
         try:
             _write_json_atomic(folder / "record.json", record)
+            saved = True
         except Exception:
             logger.warning("image-gen: could not save the record of run %s", record["id"], exc_info=True)
             with _running_guard:
                 _running[record["id"]]["record"] = record
                 _running[record["id"]]["state"] = record["state"]
-                return
-        with _running_guard:
-            _running.pop(record["id"], None)
     finally:
-        _run_lock.release()
+        # Free the guards before the run leaves ``_running``: once a poll sees the run ended, a new run
+        # can start at once.
+        try:
+            held.release()
+        finally:
+            _run_lock.release()
+            if saved:
+                with _running_guard:
+                    _running.pop(record["id"], None)
 
 
 def _error(status: int, message: str) -> JSONResponse:
@@ -458,11 +581,19 @@ def start_run(body: Any = Body(default=None)):
     except BadInput as exc:
         return _error(400, str(exc))
     if not _run_lock.acquire(blocking=False):
-        return _error(409, "Another run is still going; wait for it to end")
+        return _error(409, BUSY_ERROR)
+    held: Optional[_RunLock] = None
+    run_id: Optional[str] = None
+    folder: Optional[Path] = None
+    record: Optional[dict] = None
     try:
         endpoint, send_body, shown_body = _build_bodies(parsed)
         root = _runs_root()
         root.mkdir(parents=True, exist_ok=True)
+        held = _take_run_lock(root)
+        if held is None:  # a run started by another load of this module or another process is going
+            _run_lock.release()
+            return _error(409, BUSY_ERROR)
         while True:
             now = _now()
             run_id = f"{now.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
@@ -472,6 +603,7 @@ def start_run(body: Any = Body(default=None)):
                 break
             except FileExistsError:
                 continue
+        held.name_run(run_id)
         inputs = []
         for index, (_name, raw, mime) in enumerate(parsed["images"], start=1):
             file_name = f"input-{index}.{EXTENSIONS[mime]}"
@@ -500,20 +632,32 @@ def start_run(body: Any = Body(default=None)):
             "reported": {"size": None, "quality": None, "background": None, "model": None},
             "quota": None,
         }
+        # Saved now, as a run the dashboard stopped before it ended; the worker overwrites it atomically.
+        _write_json_atomic(folder / "record.json", {**record, "error": STOPPED_ERROR})
         with _running_guard:
             _running[run_id] = {"state": "running", "folder": folder}
         context = contextvars.copy_context()  # keeps a profile-scoped Hermes home in the worker
-        thread = threading.Thread(target=context.run, args=(_worker, record, folder, send_body),
+        thread = threading.Thread(target=context.run, args=(_worker, record, folder, send_body, held),
                                   name=f"image-gen-{run_id}", daemon=True)
         thread.start()
     except Exception as exc:
+        message = f"Could not start the run: {type(exc).__name__}: {exc}"
         try:
             with _running_guard:
-                _running.pop(locals().get("run_id", ""), None)
+                _running.pop(run_id or "", None)
+            if record is not None and folder is not None:
+                try:
+                    _write_json_atomic(folder / "record.json", {**record, "error": message[:MAX_ERROR_CHARS]})
+                except Exception:
+                    logger.debug("image-gen: could not save the record of an unstarted run", exc_info=True)
         finally:
-            _run_lock.release()
+            try:
+                if held is not None:
+                    held.release()
+            finally:
+                _run_lock.release()
         logger.warning("image-gen: could not start a run: %s", type(exc).__name__, exc_info=True)
-        return _error(500, f"Could not start the run: {type(exc).__name__}: {exc}")
+        return _error(500, message)
     return {"id": run_id, "started_at": created_at, "endpoint": endpoint, "request_body": shown_body}
 
 
@@ -527,7 +671,10 @@ def get_run(run_id: str):
             if entry.get("record") is not None:
                 return {"state": entry["state"], "record": entry["record"]}
             return {"state": "running"}
-    record = _read_record(_runs_root() / run_id)
+    root = _runs_root()
+    if _live_run_id(root) == run_id:  # started by an earlier load of this module or another process
+        return {"state": "running"}
+    record = _read_record(root / run_id)
     if record is None:
         return _error(404, "Unknown run")
     return {"state": record.get("state", "failed"), "record": record}
@@ -574,10 +721,53 @@ def _history_item(folder: Path, record: dict) -> dict:
     }
 
 
+def _json_reply(data: Any) -> Response:
+    """A JSON reply whose bytes are built here. Called from a sync route, which FastAPI runs in a worker
+    thread, so neither FastAPI's encoder nor the response's rendering runs on the dashboard's event loop."""
+    body = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    return Response(content=body, media_type="application/json")
+
+
+def _history_page(root: Path, limit: int, before: Optional[str]) -> dict:
+    """``{items, next_before}``: up to ``limit`` ended runs older than ``before``, newest first.
+
+    Folders are ordered by name, which is the run's local start time, so only the records of the page
+    and of the one run after it are read.
+    """
+    try:
+        with os.scandir(root) as entries:
+            names = [e.name for e in entries if _ID_RE.match(e.name) and e.is_dir()]
+    except OSError:
+        names = []
+    names.sort(reverse=True)
+    skip = _running_ids(root)
+    items: list[dict] = []
+    next_before = None
+    for name in names:
+        if (before is not None and name >= before) or name in skip:
+            continue
+        record = _read_record(root / name)
+        if record is None or record["id"] != name:
+            continue
+        if len(items) == limit:
+            next_before = items[-1]["id"]
+            break
+        items.append(_history_item(root / name, record))
+    return {"items": items, "next_before": next_before}
+
+
 @router.get("/history")
-def get_history():
+def get_history(limit: Optional[str] = None, before: Optional[str] = None):
+    if limit is None:
+        count = HISTORY_LIMIT
+    elif _LIMIT_RE.fullmatch(limit) and 1 <= int(limit) <= HISTORY_MAX_LIMIT:
+        count = int(limit)
+    else:
+        return _error(400, f"limit must be an integer from 1 to {HISTORY_MAX_LIMIT}")
     root = _runs_root()
-    return [_history_item(root / r["id"], r) for r in _all_records(root) if _ID_RE.match(r["id"])]
+    if before is not None and not (_ID_RE.match(before) and (root / before).is_dir()):
+        return _error(400, "before must be the id of a saved run")
+    return _json_reply(_history_page(root, count, before))
 
 
 @router.get("/quota")
