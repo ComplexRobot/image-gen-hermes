@@ -1,0 +1,25 @@
+# Third-party packages for the backend suite (tests/backend) on a GitHub runner, pinned to the
+# versions in the bundled Hermes environment on the VPS, which the suite uses there.
+# Direct: the plugin backend and the tests import these.
+fastapi==0.133.1
+starlette==1.9.0
+httpx==0.28.1
+pillow==13.0.0
+python-multipart==0.0.32
+PyYAML==6.0.3
+# Starlette's test client takes httpx2 when it is installed, as it is on the VPS.
+httpx2==2.15.1
+# Everything the packages above pull in, at the same versions as on the VPS.
+annotated-doc==0.0.5
+annotated-types==0.8.0
+anyio==4.15.1
+certifi==2026.10.19
+h11==0.16.0
+httpcore==1.0.9
+httpcore2==2.15.1
+idna==3.20
+pydantic==2.14.1
+pydantic_core==2.50.1
+truststore==0.10.5
+typing_extensions==4.16.0
+typing-inspection==0.4.4
