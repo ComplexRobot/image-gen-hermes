@@ -10,6 +10,11 @@ Routes (every body and reply is JSON):
   ``{items, next_before}``.
 - ``GET /runs/{id}/files/{name}`` returns one image of a run as a data URL plus its path on disk.
 - ``GET /quota`` returns the quota of the newest record that has one.
+- ``POST /saves`` takes ``{name, data_url}``, a finished download (PNG, JPEG or WebP) and the name the
+  tab gave it, and writes it under ``<Hermes home>/plugin-data/image-gen/saves/<id>/<name>``. The tab
+  saves that path through the app's gateway download, which names the file after it on disk, and then
+  calls ``DELETE /saves/{id}``. Leftovers older than an hour are swept when the next one is written and
+  when this module loads. The folder is outside ``runs/``, so no history or record lists it.
 
 A run survives a restart of the dashboard and a fresh load of this module (``hermes plugins update``):
 its record is saved as failed when it starts and overwritten when it ends, and the one-run guard is a
@@ -32,6 +37,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import tempfile
 import threading
 import time
@@ -93,6 +99,17 @@ _LIMIT_RE = re.compile(r"[0-9]{1,3}")
 _FILE_RE = re.compile(r"^(output\.png|thumb\.png|input-[1-9]\d?\.(png|jpg|gif|webp))$")
 _B64_RE = re.compile(r"^[A-Za-z0-9+/\r\n]+={0,2}$")
 _LONG_B64 = 512
+# Downloads saved through the backend. Every output is about 1.57 megapixels (2172x724 at the widest),
+# which is at most about 6.3 MB as an uncompressed RGBA PNG; 25 MB, the input limit, leaves room for a
+# larger output and for a WebP or JPG at quality 100.
+MAX_SAVE_BYTES = 25 * 1024 * 1024
+SAVE_MAX_AGE_S = 3600
+SAVE_STEM_CHARS = 180    # the tab's own limit on a name before its extension
+SAVE_NAME_BYTES = 240    # under the 255 bytes a file name may take on the server's disk
+SAVE_EXT_MIMES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}
+_SAVE_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_SAVE_FORBIDDEN = set('<>:"|?*')
+_WINDOWS_RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
 
 # Test seams: the tests swap these for a fake credential and an httpx MockTransport.
 _http_transport = None
@@ -805,3 +822,161 @@ def get_quota():
         if isinstance(quota, dict) and quota:
             return {**quota, "observed_at": record.get("created_at")}
     return {}
+
+
+# --- downloads saved through the backend ------------------------------------------------------------
+#
+# The app's gateway download saves a file that exists on the server and names it after the file, and
+# its save dialog opens in the folder the user last saved to and ends with the app's own Saved toast.
+# A link save from the page has neither. So the tab sends the bytes it built here, and each one gets a
+# folder of its own under ``saves/``, holding one file under the cleaned name.
+
+def _saves_root() -> Path:
+    from hermes_constants import get_hermes_home
+
+    return Path(get_hermes_home()) / "plugin-data" / PLUGIN_ID / "saves"
+
+
+def _sweep_saves(root: Optional[Path] = None, max_age_s: float = SAVE_MAX_AGE_S) -> None:
+    """Delete what is left under ``saves/`` from saves more than ``max_age_s`` seconds old. Never raises."""
+    root = root or _saves_root()
+    cutoff = time.time() - max_age_s
+    try:
+        entries = list(os.scandir(root))
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.stat(follow_symlinks=False).st_mtime >= cutoff:
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+            else:
+                os.unlink(entry.path)
+        except OSError:
+            logger.debug("image-gen: could not sweep %s", entry.name, exc_info=True)
+
+
+def _clean_save_name(name: Any) -> tuple[str, str]:
+    """``(file name, mime its extension names)``, or BadInput. Path parts are refused, not cleaned."""
+    if not isinstance(name, str):
+        raise BadInput("name must be text")
+    if "/" in name or "\\" in name or name.strip() in ("", ".", ".."):
+        raise BadInput("name must be a file name, without folders")
+    stem, dot, ext = name.rpartition(".")
+    mime = SAVE_EXT_MIMES.get(ext.lower()) if dot else None
+    if mime is None:
+        raise BadInput("name must end in .png, .jpg, .jpeg or .webp")
+    stem = "".join("-" if ch in _SAVE_FORBIDDEN or unicodedata.category(ch) == "Cc" else ch for ch in stem)
+    stem = stem.lstrip(".").rstrip(" .")
+    if stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED:
+        stem = stem.split(".", 1)[0] + "_" + stem[len(stem.split(".", 1)[0]):]
+    stem = stem[:SAVE_STEM_CHARS]
+    ext = ext.lower()
+    while stem and len(f"{stem}.{ext}".encode("utf-8")) > SAVE_NAME_BYTES:
+        stem = stem[:-1]
+    stem = stem.rstrip(" .")
+    if not stem:
+        raise BadInput("name is empty once cleaned")
+    return f"{stem}.{ext}", mime
+
+
+def _decode_save(value: Any) -> tuple[bytes, str]:
+    """``(bytes, mime)`` of a base64 PNG, JPEG or WebP data URL, or BadInput (the size check raises
+    ``_TooLarge``)."""
+    if not isinstance(value, str) or "," not in value:
+        raise BadInput("data_url must be a base64 data URL")
+    header, data = value.split(",", 1)
+    header_lc = header.strip().lower()
+    if not header_lc.startswith("data:image/") or ";base64" not in header_lc:
+        raise BadInput("data_url must be a base64 PNG, JPEG or WebP data URL")
+    if len(data) > (MAX_SAVE_BYTES // 3 + 2) * 4 + 64:
+        raise _TooLarge()
+    try:
+        raw = base64.b64decode(data.strip(), validate=True)
+    except (binascii.Error, ValueError):
+        raise BadInput("data_url is not valid base64") from None
+    if len(raw) > MAX_SAVE_BYTES:
+        raise _TooLarge()
+    mime = _sniff_mime(raw)
+    if mime not in ("image/png", "image/jpeg", "image/webp"):
+        raise BadInput("The image is not a PNG, JPEG or WebP")
+    return raw, mime
+
+
+class _TooLarge(BadInput):
+    pass
+
+
+def _write_save(name: str, raw: bytes) -> tuple[str, Path]:
+    """``(id, path)`` of ``raw`` written as ``saves/<id>/<name>``, after sweeping old leftovers."""
+    root = _saves_root()
+    root.mkdir(parents=True, exist_ok=True)
+    _sweep_saves(root)
+    while True:
+        save_id = secrets.token_hex(16)
+        folder = root / save_id
+        try:
+            folder.mkdir()
+            break
+        except FileExistsError:
+            continue
+    path = folder / name
+    try:
+        with open(path, "xb") as handle:
+            handle.write(raw)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    return save_id, path
+
+
+@router.post("/saves")
+def save_file(body: Any = Body(default=None)):
+    if not isinstance(body, dict):
+        return _error(400, "The body must be a JSON object with name and data_url")
+    try:
+        name, ext_mime = _clean_save_name(body.get("name"))
+        raw, mime = _decode_save(body.get("data_url"))
+    except _TooLarge:
+        return _error(413, f"The image is larger than {MAX_SAVE_BYTES // (1024 * 1024)} MB")
+    except BadInput as exc:
+        return _error(400, str(exc))
+    if mime != ext_mime:
+        kind = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WebP"}[mime]
+        return _error(400, f"The name's extension does not match the image, which is a {kind}")
+    try:
+        save_id, path = _write_save(name, raw)
+    except OSError as exc:
+        logger.warning("image-gen: could not write a save: %s", type(exc).__name__, exc_info=True)
+        return _error(500, f"Could not write the file: {type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS])
+    return {"id": save_id, "path": str(path.resolve()), "name": name, "bytes": len(raw)}
+
+
+@router.delete("/saves/{save_id}")
+def delete_save(save_id: str):
+    if not _SAVE_ID_RE.match(save_id):
+        return _error(404, "Unknown save")
+    folder = _saves_root() / save_id
+    if not folder.is_dir():
+        return _error(404, "Unknown save")
+    shutil.rmtree(folder, ignore_errors=True)
+    if folder.exists():
+        return _error(500, "Could not delete the file")
+    return {"deleted": True}
+
+
+def _start_sweep() -> Optional[threading.Thread]:
+    """Sweep the leftovers of earlier saves in a worker thread once this module loads, so the
+    dashboard's start does not wait on the disk. The folder is resolved here, in the loading thread."""
+    try:
+        root = _saves_root()
+    except Exception:
+        logger.debug("image-gen: no Hermes home to sweep saves in", exc_info=True)
+        return None
+    thread = threading.Thread(target=_sweep_saves, args=(root,), name="image-gen-sweep-saves", daemon=True)
+    thread.start()
+    return thread
+
+
+_startup_sweep = _start_sweep()

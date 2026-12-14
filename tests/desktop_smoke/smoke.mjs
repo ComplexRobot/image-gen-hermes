@@ -941,17 +941,26 @@ const areaIds = (v, area) => [...(v.q(`[data-ig-area="${area}"]`)?.querySelector
   const v = await mountView(backend)
   const done = backend.state.records.find(r => r.state === 'done')
   const dl = () => v.q('[data-ig="output-download"]')
+  const notes = () => calls.filter(c => c[0] === 'host.notify').map(c => c[1])
   await waitUntil('the newest done run with its download button', () => v.output().imgs > 0 && dl() && !dl().disabled)
+  const notesAtSave = notes().length
   dl()?.click()
-  await waitUntil('the download link', () => saved.length === 1)
+  await waitUntil('the gateway download and the delete of its file', () => downloads.length === 1 && backend.state.saveLog[0]?.deleted)
   {
-    const s = saved[0]
-    const blob = s && blobs.get(s.href)
+    const s = backend.state.saveLog[0]
     const original = backend.state.files.get(`${done.id}/output.png`)
+    const b64 = u => String(u ?? '').split(',')[1]
     check(
-      "download: the default name is the run's date, time and code, and PNG saves the original bytes through a named link",
-      s?.name === `${defaultName(done)}.png` && blob?.type === 'image/png' && blob?.size === original.bytes && downloads.length === 0,
-      `saved ${JSON.stringify(s?.name)} (expected ${JSON.stringify(`${defaultName(done)}.png`)}), ${blob?.type}, ${blob?.size} of ${original.bytes} bytes, gateway downloads ${downloads.length}`
+      "download: PNG sends the original bytes and the default name (the run's date, time and code) to the backend, then saves its file through the gateway download",
+      s?.name === `${defaultName(done)}.png` && s?.mime === 'image/png' && s?.bytes === original.bytes && b64(s?.data_url) === b64(original.data_url) &&
+        downloads[0]?.[0] === s?.path && downloads[0]?.[1] === s?.name && saved.length === 0,
+      `sent ${JSON.stringify(s?.name)} (expected ${JSON.stringify(`${defaultName(done)}.png`)}), ${s?.mime}, ${s?.bytes} of ${original.bytes} bytes; gateway downloads ${JSON.stringify(downloads)}; link saves ${saved.length}`
+    )
+    const order = backend.log.filter(e => /\/saves/.test(e.path)).map(e => `${e.method} ${e.path.replace(/[0-9a-f]{32}/, '<id>')}`)
+    check(
+      'download: the temporary file is deleted after the save ends, and the tab adds no toast of its own',
+      s?.deleted === true && backend.state.saves.size === 0 && order.join(', ') === 'POST /saves, DELETE /saves/<id>' && notes().length === notesAtSave,
+      `requests ${order.join(', ')}; deleted ${s?.deleted}; notices ${JSON.stringify(notes().slice(notesAtSave))}`
     )
   }
 
@@ -994,11 +1003,31 @@ const areaIds = (v, area) => [...(v.q(`[data-ig-area="${area}"]`)?.querySelector
   {
     const input = field('[data-ig="download-pattern"]')
     if (input) await setValue(input, '.a<b>c|%{model}. .')
-    const n = saved.length
+    const n = downloads.length
     dl()?.click()
-    await waitUntil('the second download link', () => saved.length === n + 1)
-    check('download: the saved name is the cleaned pattern', saved[n]?.name === 'a-b-c-gpt-image-2-codex.png', JSON.stringify(saved[n]?.name))
+    await waitUntil('the second gateway download', () => downloads.length === n + 1)
+    check('download: the saved name is the cleaned pattern', downloads[n]?.[1] === 'a-b-c-gpt-image-2-codex.png' && backend.state.saveLog.at(-1)?.name === 'a-b-c-gpt-image-2-codex.png', JSON.stringify(downloads[n]?.[1]))
     if (input) await setValue(input, '%Y-%m-%d_%H-%M-%S_%{code}')
+  }
+  // When the send to the backend fails, the tab saves through the named link as before and says so.
+  {
+    backend.setFailSaves(true)
+    const n = saved.length
+    const g = downloads.length
+    const notesAt = notes().length
+    dl()?.click()
+    await waitUntil('the fallback link and its notice', () => saved.length === n + 1 && notes().length > notesAt)
+    const s = saved[n]
+    const blob = s && blobs.get(s.href)
+    const original = backend.state.files.get(`${done.id}/output.png`)
+    const said = notes().slice(notesAt)
+    check(
+      'download: when the send to the backend fails, the tab saves the same bytes and name through a link and says so',
+      s?.name === `${defaultName(done)}.png` && blob?.type === 'image/png' && blob?.size === original.bytes && downloads.length === g &&
+        said.some(x => x?.kind === 'warning' && /link/i.test(x?.message ?? '') && /Downloads/.test(x?.message ?? '')),
+      `link ${JSON.stringify(s?.name)}, ${blob?.type}, ${blob?.size} of ${original.bytes} bytes; gateway downloads ${downloads.length - g}; notices ${JSON.stringify(said)}`
+    )
+    backend.setFailSaves(false)
   }
 
   // The settings page shows the same three settings, from the same store.

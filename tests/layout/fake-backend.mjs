@@ -491,8 +491,26 @@ export const CONTRACT_ROUTES = [
   ['GET', /^\/runs\/[^/]+$/],
   ['GET', /^\/history$/],
   ['GET', /^\/runs\/[^/]+\/files\/[^/]+$/],
-  ['GET', /^\/quota$/]
+  ['GET', /^\/quota$/],
+  ['POST', /^\/saves$/],
+  ['DELETE', /^\/saves\/[^/]+$/]
 ]
+
+// POST /saves, as the real backend checks it: a PNG, JPEG or WebP data URL whose bytes match the
+// name's extension, at most 25 MB, and a name with no path parts. The reply's path is where the
+// real backend would write the file, under its own data folder and never under runs/.
+const SAVE_MAX_BYTES = 25 * 1024 * 1024
+const SAVE_MIME_RE = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/
+const SAVE_EXT_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' }
+
+// The type the first bytes of a base64 payload say: PNG, JPEG or WebP, else null.
+function sniffBase64(b64) {
+  const head = atob(b64.slice(0, 24))
+  if (head.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png'
+  if (head.startsWith('\xff\xd8\xff')) return 'image/jpeg'
+  if (head.slice(0, 4) === 'RIFF' && head.slice(8, 12) === 'WEBP') return 'image/webp'
+  return null
+}
 
 class HttpError extends Error {
   constructor(status, body) {
@@ -523,6 +541,12 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
   const offContract = []
   let current = null // { id, started, body, endpoint, request_body }
   const finished = new Map() // id -> record (for runs started here)
+  // The temporary files of POST /saves, by id, until DELETE /saves/{id}. saveLog keeps every one
+  // with its bytes as a data URL and whether it was deleted; failSaves makes POST /saves fail.
+  state.saves = new Map()
+  state.saveLog = []
+  let failSaves = false
+  let saveCount = 0
   const listeners = new Set()
   const emit = () => listeners.forEach(fn => fn())
 
@@ -682,6 +706,36 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
       const r = state.records.find(rec => rec.quota)
       return r ? { ...r.quota, observed_at: r.created_at } : {}
     }
+    if (method === 'POST' && path === '/saves') {
+      if (failSaves) throw new HttpError(500, { error: 'Could not write the file: OSError: No space left on device' })
+      const b = body || {}
+      const bad = (msg, status = 400) => {
+        throw new HttpError(status, { error: msg })
+      }
+      if (typeof b.name !== 'string' || typeof b.data_url !== 'string') bad('name and data_url are required')
+      if (/[/\\]/.test(b.name) || b.name === '.' || b.name === '..') bad('name must be a file name, without folders')
+      const m = SAVE_MIME_RE.exec(b.data_url)
+      if (!m) bad('data_url must be a base64 PNG, JPEG or WebP data URL')
+      const bytes = Math.floor((m[2].length * 3) / 4) - (m[2].endsWith('==') ? 2 : m[2].endsWith('=') ? 1 : 0)
+      if (bytes > SAVE_MAX_BYTES) bad('The image is larger than 25 MB', 413)
+      const ext = /\.([a-z]+)$/i.exec(b.name)?.[1]?.toLowerCase()
+      const sniffed = sniffBase64(m[2])
+      if (!ext || !SAVE_EXT_MIME[ext] || SAVE_EXT_MIME[ext] !== sniffed) bad('The name\'s extension must match the image type: .png, .jpg or .webp')
+      const id = (++saveCount).toString(16).padStart(32, '0')
+      const entry = { id, name: b.name, path: `/root/.hermes/plugin-data/image-gen/saves/${id}/${b.name}`, data_url: `data:${sniffed};base64,${m[2]}`, mime: sniffed, bytes, deleted: false }
+      state.saves.set(id, entry)
+      state.saveLog.push(entry)
+      emit()
+      return { id, path: entry.path, name: entry.name, bytes }
+    }
+    if (method === 'DELETE' && (m = /^\/saves\/([^/]+)$/.exec(path))) {
+      const entry = state.saves.get(decodeURIComponent(m[1]))
+      if (!entry) throw new HttpError(404, { error: 'Unknown save' })
+      state.saves.delete(entry.id)
+      entry.deleted = true
+      emit()
+      return { deleted: true }
+    }
     offContract.push(`${method} ${path}`)
     throw new HttpError(404, { detail: 'Not Found' })
   }
@@ -710,6 +764,11 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
     state,
     current: () => current && { id: current.id, polls: current.polls || 0, endpoint: current.endpoint },
     release: (id, outcome) => finish(id ?? current?.id, outcome),
+    // The saved file a gateway download of `path` would fetch, or null.
+    savedAt: p => [...state.saves.values()].find(s => s.path === p) ?? null,
+    setFailSaves: on => {
+      failSaves = Boolean(on)
+    },
     subscribe: fn => {
       listeners.add(fn)
       return () => listeners.delete(fn)

@@ -1723,11 +1723,32 @@ function scenarios(ctx) {
         const [png, webp, jpg] = results
         const problems = []
         const stem = /^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}_[0-9a-f]{6}$/
+        const sends = await page.waitFor('the backend to get three files and delete each after its save', `(() => { const l = window.__harness.backend.state.saveLog; return l.length >= 3 && l.every(s => s.deleted) ? l.map(s => ({ name: s.name, mime: s.mime, bytes: s.bytes, deleted: s.deleted })) : null })()`, 5000).catch(async () => page.evaluate(`window.__harness.backend.state.saveLog.map(s => ({ name: s.name, mime: s.mime, bytes: s.bytes, deleted: s.deleted }))`))
+        notes.push(`sent to the backend: ${J(sends)}`)
+        if (!results.every(r => r.via === 'gateway')) problems.push(`every type should be saved through the gateway download of a file the backend wrote, got ${J(results.map(r => r.via))}`)
+        if (sends.length !== 3 || sends.some((s, i) => s.name !== results[i].name || s.bytes !== results[i].bytes || !s.deleted)) problems.push(`the backend should get each converted file and its name once, and the file should be deleted after the save: ${J(sends)}`)
         if (png.type !== 'image/png' || !png.name.endsWith('.png') || png.bytes !== original || png.pixel[3] !== 0) problems.push(`PNG should be the original ${original} bytes with its transparency`)
         if (webp.type !== 'image/webp' || !webp.name.endsWith('.webp') || webp.head[8] !== 0x57 || webp.pixel[3] > 16) problems.push('WebP should be an image/webp blob that keeps the transparency')
         if (jpg.type !== 'image/jpeg' || !jpg.name.endsWith('.jpg') || jpg.head[0] !== 0xff || jpg.head[1] !== 0xd8 || jpg.pixel.slice(0, 3).some(v => v < 245) || jpg.pixel[3] !== 255) problems.push(`JPG should be an image/jpeg blob with the transparent pixel white, it is ${J(jpg.pixel)}`)
         if (!results.every(r => stem.test(r.name.replace(/\.[a-z]+$/, '')))) problems.push(`every name should follow the default pattern: ${J(results.map(r => r.name))}`)
         if (problems.length) throw new Error(problems.join('; '))
+        // The send to the backend fails: the same JPG is saved through a named link, and a notice says so.
+        await page.evaluate('window.__harness.backend.setFailSaves(true)')
+        {
+          const n = await page.evaluate('window.__harness.saved.length')
+          const toastsAt = await page.evaluate('window.__harness.toasts.length')
+          await openRunDetail(page, `r => r.id === ${J(record.id)}`, notes)
+          const btn = await page.waitFor('the detail Download button', `(() => { const b = [...document.querySelectorAll('[role=dialog] [data-ig="detail-download"]')].find(el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible'); if (!b || b.disabled || !document.querySelector('[role=dialog] .ig-detail-image > img')?.complete) return null; const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`, 5000)
+          await page.click(btn)
+          await page.waitFor('the fallback link download', `window.__harness.saved.length === ${n + 1}`, 8000)
+          const got = await page.evaluate(`window.__harness.decodeSaved(-1, ${spot.x}, ${spot.y})`)
+          const said = await page.waitFor('the fallback notice', `(() => { const t = window.__harness.toasts.slice(${toastsAt}); return t.length ? t : null })()`, 3000)
+          notes.push(`send failed: saved ${J(got.name)} via ${got.via}, ${got.type}, ${got.bytes} bytes; notices ${J(said)}`)
+          await closeDialog(page)
+          await page.evaluate('window.__harness.backend.setFailSaves(false)')
+          if (got.via !== 'link' || got.type !== 'image/jpeg' || got.name !== jpg.name) throw new Error(`a failed send should fall back to the named link with the same JPG, got ${J(got)}`)
+          if (!said.some(t => t.kind === 'warning' && /link/i.test(t.message) && /Downloads/.test(t.message))) throw new Error(`the fallback should say the file is saved through a link into Downloads: ${J(said)}`)
+        }
         await page.click(await page.evaluate(`(${GEAR}).gearPoint`))
         await page.waitFor('the popover with JPG picked', `(${POPOVER})?.type === 'jpg'`, 3000)
       }

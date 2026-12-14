@@ -6,9 +6,11 @@
 //
 // Every route, field and value comes from the plan's "Constraints, Shared contract":
 //   POST /runs, GET /runs/{id}, GET /history?limit=&before=, GET /runs/{id}/files/{name}, GET /quota
-// under /api/plugins/image-gen, reached with ctx.rest. Images arrive as data URLs from the backend;
-// a download saves those bytes through a link with a download name, and falls back to
-// captureGatewayFileDownload() with the stored path on the backend.
+// under /api/plugins/image-gen, reached with ctx.rest. Images arrive as data URLs from the backend.
+// A download sends the finished bytes and their name to POST /saves, which writes them as a
+// temporary file; captureGatewayFileDownload() saves that file through the app's own dialog and Saved
+// toast, and DELETE /saves/{id} removes it. When the send fails, a link with a download name saves
+// the bytes instead; with no data URL, the gateway download saves the run's stored output.png.
 //
 // Nothing touches the DOM, storage or the network at module load. register() reads ctx.storage, adds
 // the stylesheet and wires the contributions; the components do the rest.
@@ -2249,7 +2251,8 @@ async function convertImage(dataUrl, type, quality) {
 }
 
 // Bytes the page holds, saved under a name it chooses: a hidden link with a download name. The app
-// shows its save dialog for it.
+// shows its save dialog for it, always in Downloads and with no toast at the end, so this is only the
+// fallback for when the backend cannot take the file.
 function clickDownloadLink(blob, name) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
@@ -2265,6 +2268,35 @@ function clickDownloadLink(blob, name) {
   } finally {
     a.remove()
     timer(() => URL.revokeObjectURL(url), 60000)
+  }
+}
+
+// The finished bytes go to the backend (POST /saves), which writes them under the name; the app's
+// gateway download then saves that file, as the Download did before the name pattern, so its dialog
+// opens in the folder last saved to and the app raises its own Saved toast (the tab adds none). The
+// gateway download settles once the save has ended, saved, cancelled or failed, and never rejects;
+// then the backend deletes the file (DELETE /saves/{id}). Throws only when the file never reached
+// the backend, so the caller can fall back to the link.
+async function saveThroughBackend(blob, name) {
+  // Captured with the REST call that writes the file, as captureGatewayFileDownload asks.
+  const download = captureDownload()
+
+  if (typeof download !== 'function') {
+    throw new Error('this desktop build has no gateway download')
+  }
+
+  const reply = await rest('/saves', { method: 'POST', body: { name, data_url: await readDataUrl(blob) }, timeoutMs: POST_TIMEOUT_MS })
+
+  if (!reply || typeof reply.path !== 'string' || typeof reply.id !== 'string') {
+    throw new Error('the backend did not say where it wrote the file')
+  }
+
+  try {
+    await download(reply.path, typeof reply.name === 'string' ? reply.name : name)
+  } catch {
+    // The app reports a failed save with its own toast.
+  } finally {
+    void rest(`/saves/${enc(reply.id)}`, { method: 'DELETE', timeoutMs: READ_TIMEOUT_MS }).catch(() => {})
   }
 }
 
@@ -2313,8 +2345,18 @@ async function saveImage(image) {
     return
   }
 
+  const fileName = `${base}${MIME_EXT[blob.type] ?? '.png'}`
+
   try {
-    clickDownloadLink(blob, `${base}${MIME_EXT[blob.type] ?? '.png'}`)
+    await saveThroughBackend(blob, fileName)
+
+    return
+  } catch {
+    notify('warning', 'The image could not be sent to the backend, so it is saved through a download link instead: the save dialog opens in Downloads.')
+  }
+
+  try {
+    clickDownloadLink(blob, fileName)
   } catch {
     gateway('The download link failed.')
   }
