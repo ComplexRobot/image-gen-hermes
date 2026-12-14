@@ -649,6 +649,74 @@ const KEPT_INPUTS = `(async () => {
   })
 })()`
 
+// The kept order and the image entries in the plugin's database ({ order, entries }), or null when
+// it has none; opened only when it exists.
+const KEPT_STORE = `(async () => {
+  if (!(await indexedDB.databases()).some(d => d.name === 'hermes.plugin.image-gen')) return null
+  return await new Promise(resolve => {
+    const r = indexedDB.open('hermes.plugin.image-gen')
+    r.onerror = () => resolve(null)
+    r.onsuccess = () => {
+      const db = r.result
+      try {
+        const t = db.transaction('inputs', 'readonly')
+        const s = t.objectStore('inputs')
+        const o = s.get('order')
+        const k = s.getAllKeys()
+        t.oncomplete = () => (db.close(), resolve({ order: o.result ?? [], entries: k.result.filter(x => x !== 'order') }))
+        t.onerror = () => (db.close(), resolve(null))
+      } catch {
+        db.close()
+        resolve(null)
+      }
+    }
+  })
+})()`
+// The kept order and the database entries name the same images, `n` of them.
+const keptMatches = (kept, n) => Boolean(kept) && kept.order.length === n && kept.entries.length === n && kept.order.every(id => kept.entries.includes(id))
+
+// Slows every read of an image back from the database (a Blob that is not a picked File) by the
+// page's `slowReads` milliseconds; a page without that query reads at full speed.
+const SLOW_READS_MS = 1500
+const SLOW_DB_READS = `(() => {
+  const delay = Number(new URLSearchParams(location.search).get('slowReads') || 0)
+  if (!(delay > 0)) return
+  const read = FileReader.prototype.readAsDataURL
+  window.__slowReads = { started: 0 }
+  FileReader.prototype.readAsDataURL = function (blob) {
+    if (blob instanceof File) return read.call(this, blob)
+    window.__slowReads.started++
+    setTimeout(() => read.call(this, blob), delay)
+  }
+})()`
+
+// Put `files` in the form of a fresh page and wait until the database keeps all of them.
+async function keepInputs(page, url, notes, files) {
+  await load(page, url)
+  await openView(page, notes)
+  const input = await page.evaluate(P('fileInput()'), { returnByValue: false })
+  if (!input.objectId) throw new Error('no file input in the input section')
+  await page.send('DOM.setFileInputFiles', { files, objectId: input.objectId })
+  await page.waitFor(`${files.length} input images to show`, `${FORM}.inputs.filter(i => i.loaded).length === ${files.length}`, 8000)
+  await page.waitFor(`${files.length} images kept in the browser database`, `(async () => { const k = await ${KEPT_STORE}; return (${keptMatches.toString()})(k, ${files.length}) })()`, 8000)
+}
+
+// Reload with the same storage and each database read slowed, run `during` while the kept images
+// are still coming back, and take the slowing out again.
+async function slowedReload(page, url, notes, during) {
+  const script = await page.send('Page.addScriptToEvaluateOnNewDocument', { source: SLOW_DB_READS })
+  try {
+    await load(page, url, { fresh: false, query: `&slowReads=${SLOW_READS_MS}` })
+    await openView(page, notes)
+    await page.waitFor('the first kept image back', `${FORM}.inputs.filter(i => i.loaded).length >= 1`, SLOW_READS_MS * 2 + 4000)
+    return await during()
+  } finally {
+    await page.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: script.identifier }).catch(() => {})
+  }
+}
+
+const formNames = async page => (await page.evaluate(FORM)).inputs.map(i => i.alt)
+
 // The form must come back as it was saved; the images arrive from the database a moment later.
 async function compareForm(page, expected, notes, when) {
   const got = await page.waitFor(`the form to come back ${when}`, `(() => { const f = ${FORM_STATE}; return JSON.stringify(f) === ${J(JSON.stringify(expected))} && f })()`, 6000).catch(() => null)
@@ -1661,6 +1729,84 @@ function scenarios(ctx) {
         await closeDialog(page)
         await page.waitFor('the form still restored', `(() => { const f = ${FORM}; return f.prompt === ${J(record.prompt)} && f.inputs.filter(i => i.loaded).length === 2 })()`, 3000)
         await page.evaluate(P('scrollTop()'))
+      }
+    },
+    // Restore settings while last session's input images are still coming back from the database
+    // (each read slowed): the loading stops, and the form, the kept order and the database hold the
+    // run's inputs alone, also after one more reload.
+    {
+      name: 'restore-during-input-reload',
+      async run(page, notes) {
+        const old = inputFiles.slice(0, 4)
+        await keepInputs(page, url, notes, old)
+        let names = null
+        await slowedReload(page, url, notes, async () => {
+          const record = await openRunDetail(page, 'r => r.inputs.length === 2', notes)
+          names = record.inputs.map(i => i.name)
+          const restore = await page.waitFor('the Restore settings button', `(() => { const b = document.querySelector('[role=dialog] [data-ig="detail-restore"]'); if (!b || b.disabled) return null; const r = b.getBoundingClientRect(); return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) } })()`, 5000)
+          const before = await formNames(page)
+          notes.push(`kept ${old.length} images, reloaded with each database read slowed by ${SLOW_READS_MS} ms; back before the click: ${J(before)}`)
+          if (before.length >= old.length) throw new Error('every kept image was back before Restore settings was clicked, so the race was not tested')
+          await page.click(restore)
+          await page.waitFor("the run's inputs in the form", `${FORM}.inputs.filter(i => i.loaded).map(i => i.alt).join('|') === ${J(names.join('|'))}`, 6000)
+          // Long enough for every kept image left to come back had the loading gone on.
+          await sleep(old.length * SLOW_READS_MS + 1000)
+          const after = await formNames(page)
+          const kept = await page.evaluate(KEPT_STORE)
+          notes.push(`after the click and ${old.length * SLOW_READS_MS + 1000} ms: form ${J(after)}; kept order ${kept?.order.length} ids, database ${kept?.entries.length} images; slowed reads started ${await page.evaluate('window.__slowReads.started')}`)
+          if (after.join('|') !== names.join('|')) throw new Error(`the form holds ${J(after)}, not only the run's inputs ${J(names)}`)
+          if (!keptMatches(kept, names.length)) throw new Error(`the kept order has ${kept?.order.length} ids and the database ${kept?.entries.length} images, not the run's ${names.length}`)
+          await closeDialog(page)
+        })
+        await load(page, url, { fresh: false })
+        await openView(page, notes)
+        await page.waitFor("the run's inputs back after a reload", `${FORM}.inputs.filter(i => i.loaded).map(i => i.alt).join('|') === ${J(names.join('|'))}`, 6000)
+        await sleep(1000)
+        const again = await formNames(page)
+        const kept = await page.evaluate(KEPT_STORE)
+        notes.push(`after one more reload: form ${J(again)}; kept order ${kept?.order.length} ids, database ${kept?.entries.length} images`)
+        if (again.join('|') !== names.join('|')) throw new Error(`after one more reload the form holds ${J(again)}, not only ${J(names)}`)
+        if (!keptMatches(kept, names.length)) throw new Error(`after one more reload the kept order has ${kept?.order.length} ids and the database ${kept?.entries.length} images`)
+      }
+    },
+    // An image added while last session's images are still coming back: it stays, the loading stops
+    // with the images it had added, and the rest leave the form, the kept order and the database.
+    {
+      name: 'add-during-input-reload',
+      async run(page, notes) {
+        const old = inputFiles.slice(0, 3)
+        const oldNames = old.map(f => path.basename(f))
+        const added = path.basename(inputFiles[3])
+        await keepInputs(page, url, notes, old)
+        let after = null
+        await slowedReload(page, url, notes, async () => {
+          const before = await formNames(page)
+          notes.push(`kept ${J(oldNames)}, reloaded with each database read slowed by ${SLOW_READS_MS} ms; back before the add: ${J(before)}`)
+          if (before.length >= old.length) throw new Error('every kept image was back before the add, so the race was not tested')
+          const input = await page.evaluate(P('fileInput()'), { returnByValue: false })
+          if (!input.objectId) throw new Error('no file input in the input section')
+          await page.send('DOM.setFileInputFiles', { files: [inputFiles[3]], objectId: input.objectId })
+          await page.waitFor(`${added} in the form`, `${FORM}.inputs.some(i => i.loaded && i.alt === ${J(added)})`, 5000)
+          const atAdd = await formNames(page)
+          await sleep(old.length * SLOW_READS_MS + 1000)
+          after = await formNames(page)
+          const kept = await page.evaluate(KEPT_STORE)
+          notes.push(`right after the add: ${J(atAdd)}; ${old.length * SLOW_READS_MS + 1000} ms later: ${J(after)}; kept order ${kept?.order.length} ids, database ${kept?.entries.length} images`)
+          const earlier = after.slice(0, -1)
+          if (after[after.length - 1] !== added) throw new Error(`${added} is not the last image: ${J(after)}`)
+          if (after.join('|') !== atAdd.join('|')) throw new Error(`kept images arrived after the add: ${J(atAdd)} became ${J(after)}`)
+          if (!earlier.length || earlier.join('|') !== oldNames.slice(0, earlier.length).join('|')) throw new Error(`the images before ${added} are not the first kept ones in order: ${J(earlier)}`)
+          if (!keptMatches(kept, after.length)) throw new Error(`the kept order has ${kept?.order.length} ids and the database ${kept?.entries.length} images, not the form's ${after.length}`)
+        })
+        await load(page, url, { fresh: false })
+        await openView(page, notes)
+        await page.waitFor('the same images back after a reload', `${FORM}.inputs.filter(i => i.loaded).map(i => i.alt).join('|') === ${J(after.join('|'))}`, 6000)
+        await sleep(1000)
+        const again = await formNames(page)
+        const kept = await page.evaluate(KEPT_STORE)
+        notes.push(`after one more reload: form ${J(again)}; kept order ${kept?.order.length} ids, database ${kept?.entries.length} images`)
+        if (again.join('|') !== after.join('|')) throw new Error(`after one more reload the form holds ${J(again)}, not ${J(after)}`)
+        if (!keptMatches(kept, after.length)) throw new Error(`after one more reload the kept order has ${kept?.order.length} ids and the database ${kept?.entries.length} images`)
       }
     },
     {

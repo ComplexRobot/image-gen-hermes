@@ -1216,8 +1216,13 @@ function dataUrlBlob(dataUrl, type) {
 }
 
 // Starts keeping the form; returns the function that stops it.
+//
+// The loading of the last session's images ends as soon as anything else changes the image list
+// (Restore settings, a file added, a removal): the images it has not added by then are no longer
+// part of the form, so they leave the stored order and the database, and they never arrive after
+// the new list.
 function keepForm() {
-  const state = { stopped: false, ids: new Map(), restoring: [], chain: Promise.resolve(), db: openInputsDb() }
+  const state = { stopped: false, ids: new Map(), restoring: [], loading: true, appending: false, chain: Promise.resolve(), db: openInputsDb() }
   const idOf = item => state.ids.get(item?.key ?? item)
 
   // Write the images added since the last change, drop the removed ones, and write the order.
@@ -1282,8 +1287,17 @@ function keepForm() {
       })
   }
 
-  // The images of the last session, appended one by one as each is read back.
+  // The images of the last session, appended one by one as each is read back, until the list is
+  // changed by anything else.
   const restoreInputs = async () => {
+    try {
+      await loadInputs()
+    } finally {
+      state.loading = false
+    }
+  }
+
+  const loadInputs = async () => {
     const db = await state.db
 
     if (!db || state.stopped) {
@@ -1297,6 +1311,17 @@ function keepForm() {
 
       order = Array.isArray(req.result) ? req.result.filter(id => typeof id === 'string') : []
     } catch {
+      return
+    }
+
+    if (state.stopped) {
+      return
+    }
+
+    // The list changed before the order was read: none of the last session's images is in the form.
+    if (!state.loading) {
+      syncInputs(order)
+
       return
     }
 
@@ -1331,11 +1356,22 @@ function keepForm() {
         return
       }
 
+      // Ended by a change from outside, which dropped this image and the ones after it.
+      if (!state.loading) {
+        break
+      }
+
       state.restoring = state.restoring.filter(x => x !== id)
 
       if (item && S.inputs.get().length < MAX_INPUTS) {
         state.ids.set(item.key, id)
-        S.inputs.set(list => [...list, item])
+        state.appending = true
+
+        try {
+          S.inputs.set(list => [...list, item])
+        } finally {
+          state.appending = false
+        }
       } else {
         lost.push(name ?? 'An input image')
         syncInputs([id])
@@ -1348,7 +1384,21 @@ function keepForm() {
   }
 
   const stopForm = S.form.subscribe(() => storageSet(STORAGE_FORM, S.form.get()))
-  const stopInputs = S.inputs.subscribe(() => syncInputs())
+  const stopInputs = S.inputs.subscribe(() => {
+    if (!state.loading || state.appending) {
+      syncInputs()
+
+      return
+    }
+
+    // Any other change ends the loading: the images it has not added yet leave the stored order
+    // and the database.
+    const dropped = state.restoring
+
+    state.loading = false
+    state.restoring = []
+    syncInputs(dropped)
+  })
 
   void restoreInputs()
 
