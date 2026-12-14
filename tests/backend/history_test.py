@@ -165,6 +165,8 @@ class HistoryPagingTest(BackendCase):
             self.assertEqual(self.client.get(f"{PREFIX}/history", params={"limit": value}).status_code, 200)
 
     def test_reads_only_the_records_the_page_needs(self):
+        """The first request reads each record once for its creation time and keeps that time; a later
+        request reads only the records of its page and of the one run after it."""
         for run_id in run_ids(60):
             write_record(self.runs_dir, run_id)
         reads = []
@@ -174,9 +176,15 @@ class HistoryPagingTest(BackendCase):
             reads.append(folder.name)
             return real(folder)
         self.api._read_record = counting
+        self.page(limit=5)
+        self.assertLessEqual(len(reads), 60 + 6, f"{len(reads)} records read for a first page of 5")
+        reads.clear()
         page = self.page(limit=5)
         self.assertLessEqual(len(reads), 6, f"{len(reads)} records read for a page of 5")
         self.assertEqual(len(page["items"]), 5)
+        reads.clear()
+        self.page(limit=5, before=page["next_before"])
+        self.assertLessEqual(len(reads), 6, f"{len(reads)} records read for the next page of 5")
 
     def test_history_reply_is_encoded_off_the_event_loop(self):
         """The JSON is built in the worker thread: no JSON encoding of the reply runs on the loop."""
@@ -210,6 +218,82 @@ class HistoryPagingTest(BackendCase):
         self.assertIn(("json.dumps", False), calls)
         self.assertEqual(reply.headers["content-type"], "application/json")
         self.assertEqual(len(reply.json()["items"]), 20)
+
+
+PDT = timezone(timedelta(hours=-7))
+
+# When the clocks go back on 2026-11-01 in Los Angeles, 01:00 to 01:59 comes twice: first in PDT, then in
+# PST. These six runs were made in this order; their ids, which hold the local time without the offset,
+# sort F, C, E, B, D, A.
+REPEATED_HOUR = [
+    datetime(2026, 11, 1, 0, 40, tzinfo=PDT),   # A
+    datetime(2026, 11, 1, 1, 20, tzinfo=PDT),   # B
+    datetime(2026, 11, 1, 1, 50, tzinfo=PDT),   # C
+    datetime(2026, 11, 1, 1, 5, tzinfo=PST),    # D, 15 minutes after C
+    datetime(2026, 11, 1, 1, 30, tzinfo=PST),   # E
+    datetime(2026, 11, 1, 2, 10, tzinfo=PST),   # F
+]
+
+
+class RepeatedHourTest(BackendCase):
+    """The history lists runs in the order they were made, also across the hour that comes twice."""
+
+    def run_at(self, when: datetime) -> str:
+        self.api._now = lambda: when
+        data = self.run_to_end(prompt=f"made at {when.isoformat()}")
+        self.assertEqual(data["record"]["created_at"], when.isoformat(timespec="seconds"))
+        return data["record"]["id"]
+
+    def page(self, client=None, **params):
+        reply = (client or self.client).get(f"{PREFIX}/history", params=params)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        return reply.json()
+
+    def test_runs_in_the_repeated_hour_are_listed_newest_first(self):
+        made = [self.run_at(when) for when in REPEATED_HOUR]
+        self.assertNotEqual(sorted(made), made, "the ids should sort in another order than the runs were made")
+        self.assertEqual([i["id"] for i in self.page()["items"]], made[::-1])
+        fresh = self.make_client(self.make_api(FakeCodex()))
+        self.assertEqual([i["id"] for i in self.page(fresh)["items"]], made[::-1])
+
+    def test_paging_over_the_repeated_hour_lists_every_run_once(self):
+        made = [self.run_at(when) for when in REPEATED_HOUR[:5]]  # A to E, E at 01:30 PST
+        # Two older records from before the created_at field could be missing: ordered by their ids.
+        old = ["20261030-120000-0000000a", "20261030-130000-0000000b"]
+        for run_id in old:
+            write_record(self.runs_dir, run_id, created_at=None)
+        expected = made[::-1] + old[::-1]
+
+        seen, before, pages, late = [], None, 0, None
+        while True:
+            params = {"limit": 2} if before is None else {"limit": 2, "before": before}
+            page = self.page(**params)
+            pages += 1
+            seen += [i["id"] for i in page["items"]]
+            if pages == 1:
+                # A run ends between two page requests. It is the newest, and its id (01:45) sorts
+                # among the ids of the hour, below C's (01:50).
+                late = self.run_at(datetime(2026, 11, 1, 1, 45, tzinfo=PST))
+            if page["next_before"] is None:
+                break
+            self.assertEqual(page["next_before"], page["items"][-1]["id"])
+            before = page["next_before"]
+        self.assertEqual(seen, expected)
+        self.assertEqual(pages, 4)
+        self.assertNotIn(late, seen)
+        self.assertEqual(self.page(limit=1)["items"][0]["id"], late)
+
+        # Walked again from the top with every page size, each run is listed once and in order.
+        for limit in range(1, 10):
+            seen, before = [], None
+            while True:
+                params = {"limit": limit} if before is None else {"limit": limit, "before": before}
+                page = self.page(**params)
+                seen += [i["id"] for i in page["items"]]
+                if page["next_before"] is None:
+                    break
+                before = page["next_before"]
+            self.assertEqual(seen, [late] + expected, f"limit {limit}")
 
 
 class QuotaTest(BackendCase):

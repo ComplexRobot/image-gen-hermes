@@ -98,6 +98,7 @@ _ID_RE = re.compile(r"^\d{8}-\d{6}-[0-9a-f]{8}$")
 _LIMIT_RE = re.compile(r"[0-9]{1,3}")
 _FILE_RE = re.compile(r"^(output\.png|thumb\.png|input-[1-9]\d?\.(png|jpg|gif|webp))$")
 _B64_RE = re.compile(r"^[A-Za-z0-9+/\r\n]+={0,2}$")
+_LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
 _LONG_B64 = 512
 # Downloads saved through the backend. Every output is about 1.57 megapixels (2172x724 at the widest),
 # which is at most about 6.3 MB as an uncompressed RGBA PNG; 25 MB, the input limit, leaves room for a
@@ -322,8 +323,9 @@ def _decode_input(index: int, item: Any) -> tuple[str, bytes, str]:
         raise BadInput(f"{label} must be an object with name and data_url")
     name = item.get("name")
     name = name if isinstance(name, str) else ""
-    if name:
-        label = f"Image {index} ({name})"
+    shown = _clean_input_name(name)  # cleaned, so an error reply never quotes a lone surrogate
+    if shown:
+        label = f"Image {index} ({shown})"
     value = item.get("data_url")
     if not isinstance(value, str) or "," not in value:
         raise BadInput(f"{label} has no data URL")
@@ -348,9 +350,26 @@ def _decode_input(index: int, item: Any) -> tuple[str, bytes, str]:
     return name, raw, mime
 
 
+def _unusable(ch: str) -> bool:
+    """True for a control character or a lone surrogate. A JSON body can carry half of an emoji pair as
+    an escape (``\\ud83d``) or as its raw bytes, and Python reads either as a lone surrogate, which no
+    UTF-8 file or reply can hold."""
+    return unicodedata.category(ch) in ("Cc", "Cs")
+
+
+def _storable(text: str) -> bool:
+    """True when ``text`` can be written as UTF-8, that is, when it holds no lone surrogate."""
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
+
+
 def _clean_input_name(name: str) -> str:
-    """The tab's original file name as sent, without control characters and cut to 255 characters."""
-    return "".join(ch for ch in name if unicodedata.category(ch) != "Cc")[:MAX_INPUT_NAME_CHARS]
+    """The tab's original file name as sent, without control characters or lone surrogates and cut to
+    255 characters."""
+    return "".join(ch for ch in name if not _unusable(ch))[:MAX_INPUT_NAME_CHARS]
 
 
 def _parse_run_body(body: Any) -> dict:
@@ -359,6 +378,9 @@ def _parse_run_body(body: Any) -> dict:
     prompt = body.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         raise BadInput("prompt must be non-empty text")
+    if not _storable(prompt):
+        raise BadInput("prompt holds half of an emoji pair (a lone surrogate), which cannot be stored as "
+                       "UTF-8; remove it or complete the emoji")
     aspect = body.get("aspect")
     if not isinstance(aspect, str) or aspect not in SIZES:
         raise BadInput(ASPECT_ERROR)
@@ -612,6 +634,9 @@ def _worker(record: dict, folder: Path, body: dict, held: _RunLock) -> None:
 
 
 def _error(status: int, message: str) -> JSONResponse:
+    # An exception's text can quote what a request sent; a lone surrogate in it would make this reply
+    # itself fail, so each one becomes U+FFFD.
+    message = _LONE_SURROGATE_RE.sub("\ufffd", message)
     return JSONResponse({"error": message}, status_code=status)
 
 
@@ -626,6 +651,7 @@ def start_run(body: Any = Body(default=None)):
     held: Optional[_RunLock] = None
     run_id: Optional[str] = None
     folder: Optional[Path] = None
+    made: Optional[Path] = None  # the run folder, once this call has created it
     record: Optional[dict] = None
     try:
         endpoint, send_body, shown_body = _build_bodies(parsed)
@@ -641,6 +667,7 @@ def start_run(body: Any = Body(default=None)):
             folder = root / run_id
             try:
                 folder.mkdir()
+                made = folder
                 break
             except FileExistsError:
                 continue
@@ -690,11 +717,16 @@ def start_run(body: Any = Body(default=None)):
         try:
             with _running_guard:
                 _running.pop(run_id or "", None)
-            if record is not None and folder is not None:
+            saved = False
+            if record is not None and made is not None:
                 try:
-                    _write_json_atomic(folder / "record.json", {**record, "error": message[:MAX_ERROR_CHARS]})
+                    _write_json_atomic(made / "record.json", {**record, "error": message[:MAX_ERROR_CHARS]})
+                    saved = True
                 except Exception:
                     logger.debug("image-gen: could not save the record of an unstarted run", exc_info=True)
+            if made is not None and not saved:
+                # No record could be saved, so no history lists this folder: remove it with its inputs.
+                shutil.rmtree(made, ignore_errors=True)
         finally:
             try:
                 if held is not None:
@@ -773,24 +805,82 @@ def _json_reply(data: Any) -> Response:
     return Response(content=body, media_type="application/json")
 
 
-def _history_page(root: Path, limit: int, before: Optional[str]) -> dict:
-    """``{items, next_before}``: up to ``limit`` ended runs older than ``before``, newest first.
+def _id_stamp(run_id: str) -> float:
+    """The POSIX time of the local start time a run id holds, read in this server's time zone (in the
+    hour that comes twice, as its first pass). 0.0 when the id holds no valid time."""
+    try:
+        return datetime.strptime(run_id[:15], "%Y%m%d-%H%M%S").timestamp()
+    except (ValueError, OverflowError, OSError):
+        return 0.0
 
-    Folders are ordered by name, which is the run's local start time, so only the records of the page
-    and of the one run after it are read.
+
+def _created_key(run_id: str, record: Optional[dict]) -> tuple[float, str]:
+    """``(POSIX time the run was made, id)``, the history's order. The time comes from the record's
+    ``created_at``, which carries the UTC offset; a record without one, or with one that does not
+    parse, falls back to the time in its id. The id breaks ties within one second."""
+    created = record.get("created_at") if isinstance(record, dict) else None
+    if isinstance(created, str):
+        try:
+            return datetime.fromisoformat(created).timestamp(), run_id
+        except (ValueError, OverflowError, OSError):
+            pass
+    return _id_stamp(run_id), run_id
+
+
+# Creation keys of the records the history has read, by run folder path, with the change time and size
+# of the record.json they were read from. A record's created_at never changes once it is written, so a
+# later page stats each record instead of reading it.
+_history_keys: dict[str, tuple[tuple[int, int], tuple[float, str]]] = {}
+_history_keys_guard = threading.Lock()
+
+
+def _history_key(root: Path, name: str) -> Optional[tuple[float, str]]:
+    """The creation key of run ``name``, or None when it has no readable record of its own."""
+    folder = root / name
+    try:
+        info = os.stat(folder / "record.json")
+    except OSError:
+        return None
+    signature = (info.st_mtime_ns, info.st_size)
+    with _history_keys_guard:
+        known = _history_keys.get(str(folder))
+    if known is not None and known[0] == signature:
+        return known[1]
+    record = _read_record(folder)
+    if record is None or record["id"] != name:
+        return None
+    key = _created_key(name, record)
+    with _history_keys_guard:
+        _history_keys[str(folder)] = (signature, key)
+    return key
+
+
+def _history_page(root: Path, limit: int, before: Optional[str]) -> dict:
+    """``{items, next_before}``: up to ``limit`` ended runs made before run ``before``, newest first.
+
+    Runs are ordered by the time they were made, from each record's ``created_at``, which carries the
+    UTC offset. The folder names hold the local time without it, so in the hour that comes twice when
+    the clocks go back they sort in another order. Each record is read once for that time, which is
+    kept; after that only the records of the page and of the one run after it are read.
     """
     try:
         with os.scandir(root) as entries:
             names = [e.name for e in entries if _ID_RE.match(e.name) and e.is_dir()]
     except OSError:
         names = []
-    names.sort(reverse=True)
     skip = _running_ids(root)
+    keys = [key for key in (_history_key(root, name) for name in names if name not in skip) if key is not None]
+    present = {str(root / name) for name in names}
+    with _history_keys_guard:  # forget the runs of this folder that are gone
+        for gone in [path for path in _history_keys if Path(path).parent == root and path not in present]:
+            del _history_keys[gone]
+    if before is not None:
+        bound = _history_key(root, before) or (_id_stamp(before), before)
+        keys = [key for key in keys if key < bound]
+    keys.sort(reverse=True)
     items: list[dict] = []
     next_before = None
-    for name in names:
-        if (before is not None and name >= before) or name in skip:
-            continue
+    for _stamp, name in keys:
         record = _read_record(root / name)
         if record is None or record["id"] != name:
             continue
@@ -867,7 +957,7 @@ def _clean_save_name(name: Any) -> tuple[str, str]:
     mime = SAVE_EXT_MIMES.get(ext.lower()) if dot else None
     if mime is None:
         raise BadInput("name must end in .png, .jpg, .jpeg or .webp")
-    stem = "".join("-" if ch in _SAVE_FORBIDDEN or unicodedata.category(ch) == "Cc" else ch for ch in stem)
+    stem = "".join("-" if ch in _SAVE_FORBIDDEN or _unusable(ch) else ch for ch in stem)
     stem = stem.lstrip(".").rstrip(" .")
     if stem.split(".", 1)[0].upper() in _WINDOWS_RESERVED:
         stem = stem.split(".", 1)[0] + "_" + stem[len(stem.split(".", 1)[0]):]
