@@ -449,7 +449,7 @@ export function interruptedRecord(d) {
     duration_s: null,
     reply_headers: [],
     reply_json: null,
-    error: 'The dashboard stopped before the run ended.',
+    error: STOPPED_ERROR,
     request_id: null,
     output: null,
     reported: { size: null, quality: null, background: null, model: null },
@@ -484,7 +484,61 @@ export function historyItem(record, files) {
 const ASPECTS = [...RATIO_IDS, 'square', 'portrait', 'landscape']
 const QUALITIES = ['low', 'medium', 'high']
 const BACKGROUNDS = ['opaque', 'transparent']
-const MIME_RE = /^data:(image\/(?:png|jpeg|gif|webp));base64,([A-Za-z0-9+/=]+)$/
+
+// The real backend's error texts (dashboard/plugin_api.py), word for word.
+const ASPECT_ERROR = `aspect must be one of the ratios ${RATIO_IDS.join(', ')} (square, portrait and landscape are still accepted)`
+const BUSY_ERROR = 'Another run is still going; wait for it to end'
+export const STOPPED_ERROR = 'The dashboard stopped before this run ended, so its reply was not saved.'
+const MAX_IMAGES = 16
+const MAX_IMAGE_BYTES = 25 * 1024 * 1024
+const HISTORY_MAX_LIMIT = 100
+const ID_RE = /^\d{8}-\d{6}-[0-9a-f]{8}$/
+const LIMIT_RE = /^[0-9]{1,3}$/
+const FILE_RE = /^(output\.png|thumb\.png|input-[1-9]\d?\.(png|jpg|gif|webp))$/
+const SAVE_ID_RE = /^[0-9a-f]{32}$/
+const EXTENSIONS = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' }
+const isObject = v => v !== null && typeof v === 'object' && !Array.isArray(v)
+
+// base64.b64decode(data.strip(), validate=True): the alphabet with at most two '=' at the end, and
+// a length that is a multiple of 4. The decoded length, or null when Python would refuse it.
+function b64Length(data) {
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(data) || data.length % 4) return null
+  return (data.length / 4) * 3 - (data.endsWith('==') ? 2 : data.endsWith('=') ? 1 : 0)
+}
+
+// The type the first bytes of a base64 payload say: PNG, JPEG, GIF or WebP, else null.
+function sniffBase64(b64) {
+  const head = atob(b64.slice(0, 16))
+  if (head.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png'
+  if (head.startsWith('\xff\xd8\xff')) return 'image/jpeg'
+  if (head.slice(0, 6) === 'GIF87a' || head.slice(0, 6) === 'GIF89a') return 'image/gif'
+  if (head.length >= 12 && head.slice(0, 4) === 'RIFF' && head.slice(8, 12) === 'WEBP') return 'image/webp'
+  return null
+}
+
+// One { name, data_url } entry of POST /runs, checked as _decode_input checks it: { name, b64,
+// bytes, mime }, or a 400 through `bad` with the real text.
+function decodeInput(index, item, bad) {
+  let label = `Image ${index}`
+  if (!isObject(item)) bad(`${label} must be an object with name and data_url`)
+  const name = typeof item.name === 'string' ? item.name : ''
+  if (name) label = `Image ${index} (${name})`
+  const value = item.data_url
+  if (typeof value !== 'string' || !value.includes(',')) bad(`${label} has no data URL`)
+  const comma = value.indexOf(',')
+  const header = value.slice(0, comma).trim().toLowerCase()
+  const data = value.slice(comma + 1)
+  if (!header.startsWith('data:image/') || !header.includes(';base64')) bad(`${label} must be a base64 data:image URL`)
+  if (data.length > (Math.floor(MAX_IMAGE_BYTES / 3) + 2) * 4 + 64) bad(`${label} is larger than 25 MB`)
+  const b64 = data.trim()
+  const bytes = b64Length(b64)
+  if (bytes === null) bad(`${label} is not valid base64`)
+  if (!bytes) bad(`${label} is empty`)
+  if (bytes > MAX_IMAGE_BYTES) bad(`${label} is larger than 25 MB`)
+  const mime = sniffBase64(b64)
+  if (!mime) bad(`${label} is not a PNG, JPEG, GIF or WebP image`)
+  return { name, b64, bytes, mime }
+}
 
 export const CONTRACT_ROUTES = [
   ['POST', /^\/runs$/],
@@ -496,21 +550,12 @@ export const CONTRACT_ROUTES = [
   ['DELETE', /^\/saves\/[^/]+$/]
 ]
 
-// POST /saves, as the real backend checks it: a PNG, JPEG or WebP data URL whose bytes match the
-// name's extension, at most 25 MB, and a name with no path parts. The reply's path is where the
-// real backend would write the file, under its own data folder and never under runs/.
+// POST /saves, as the real backend checks it: a name with no path parts and a known extension, a
+// PNG, JPEG or WebP data URL at most 25 MB whose bytes match the extension. The reply's path is
+// where the real backend would write the file, under its own data folder and never under runs/.
 const SAVE_MAX_BYTES = 25 * 1024 * 1024
-const SAVE_MIME_RE = /^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=]+)$/
 const SAVE_EXT_MIME = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp' }
-
-// The type the first bytes of a base64 payload say: PNG, JPEG or WebP, else null.
-function sniffBase64(b64) {
-  const head = atob(b64.slice(0, 24))
-  if (head.startsWith('\x89PNG\r\n\x1a\n')) return 'image/png'
-  if (head.startsWith('\xff\xd8\xff')) return 'image/jpeg'
-  if (head.slice(0, 4) === 'RIFF' && head.slice(8, 12) === 'WEBP') return 'image/webp'
-  return null
-}
+const SAVE_KIND = { 'image/png': 'PNG', 'image/jpeg': 'JPEG', 'image/webp': 'WebP' }
 
 class HttpError extends Error {
   constructor(status, body) {
@@ -557,15 +602,13 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
 
   function finish(id, outcome = 'done') {
     if (!current || current.id !== id) throw new Error(`fake backend: no running run ${id}`)
-    const { body, started, endpoint } = current
+    const { body, started, endpoint, decoded = [] } = current
     const end = now()
     const nowSec = Math.floor(end.getTime() / 1000)
-    const inputs = (body.images || []).map((img, i) => {
-      const m = MIME_RE.exec(img.data_url)
-      const ext = m[1].split('/')[1].replace('jpeg', 'jpg')
-      const bytes = Math.floor((m[2].length * 3) / 4)
-      state.files.set(`${id}/input-${i + 1}.${ext}`, { data_url: img.data_url, bytes })
-      const entry = { file: `input-${i + 1}.${ext}`, bytes, mime: m[1] }
+    const inputs = decoded.map((img, i) => {
+      const ext = EXTENSIONS[img.mime]
+      state.files.set(`${id}/input-${i + 1}.${ext}`, { data_url: `data:${img.mime};base64,${img.b64}`, bytes: img.bytes })
+      const entry = { file: `input-${i + 1}.${ext}`, bytes: img.bytes, mime: img.mime }
       const name = cleanInputName(img.name)
       if (name) entry.name = name
       return entry
@@ -640,32 +683,26 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
     const extra = [...query.keys()].filter(k => !(method === 'GET' && path === '/history' && (k === 'limit' || k === 'before')))
     if (extra.length) offContract.push(`${method} ${path}?${extra.join('&')}`)
     if (method === 'POST' && path === '/runs') {
-      const b = body || {}
-      const bad = (msg) => {
+      // The checks of _parse_run_body and _decode_input, in their order and with their texts.
+      const bad = msg => {
         throw new HttpError(400, { error: msg })
       }
-      if (typeof b.prompt !== 'string' || !b.prompt.trim()) bad('prompt is required')
-      if (!ASPECTS.includes(b.aspect)) bad(`aspect must be one of the ratios ${RATIO_IDS.join(', ')} (square, portrait and landscape are still accepted)`)
-      if (!QUALITIES.includes(b.quality)) bad(`quality must be one of ${QUALITIES.join(', ')}`)
-      if (!BACKGROUNDS.includes(b.background)) bad(`background must be one of ${BACKGROUNDS.join(', ')}`)
+      if (!isObject(body)) bad('The body must be a JSON object')
+      const b = body
+      if (typeof b.prompt !== 'string' || !b.prompt.trim()) bad('prompt must be non-empty text')
+      if (typeof b.aspect !== 'string' || !ASPECTS.includes(b.aspect)) bad(ASPECT_ERROR)
+      if (!QUALITIES.includes(b.quality)) bad('quality must be low, medium or high')
+      if (!BACKGROUNDS.includes(b.background)) bad('background must be opaque or transparent')
       const images = b.images ?? []
-      if (!Array.isArray(images)) bad('images must be a list')
-      if (images.length > 16) bad('at most 16 input images')
-      for (const img of images) {
-        if (!img || typeof img.name !== 'string' || typeof img.data_url !== 'string') bad('each image needs name and data_url')
-        const m = MIME_RE.exec(img.data_url)
-        if (!m) bad(`${img.name}: only PNG, JPEG, GIF or WebP data URLs`)
-        if ((m[2].length * 3) / 4 > 25 * 1024 * 1024) bad(`${img.name}: larger than 25 MB`)
-      }
-      if (current) throw new HttpError(409, { error: 'another run is going' })
+      if (!Array.isArray(images)) bad('images must be a list of {name, data_url}')
+      if (images.length > MAX_IMAGES) bad(`At most ${MAX_IMAGES} input images are allowed, got ${images.length}`)
+      const decoded = images.map((img, i) => decodeInput(i + 1, img, bad))
+      if (current) throw new HttpError(409, { error: BUSY_ERROR })
       const started = now()
       const id = runId(started)
       const endpoint = images.length ? 'images/edits' : 'images/generations'
-      const inputs = images.map(img => {
-        const m = MIME_RE.exec(img.data_url)
-        return { bytes: Math.floor((m[2].length * 3) / 4), mime: m[1] }
-      })
-      current = { id, started, body: { ...b, images }, endpoint }
+      const inputs = decoded.map(d => ({ bytes: d.bytes, mime: d.mime }))
+      current = { id, started, body: { ...b, images }, decoded, endpoint }
       if (mode === 'auto') {
         const outcome = /fail/i.test(b.prompt) ? 'failed' : 'done'
         setTimeout(() => current?.id === id && finish(id, outcome), autoMs)
@@ -676,21 +713,28 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
     let m
     if (method === 'GET' && (m = /^\/runs\/([^/]+)$/.exec(path))) {
       const id = decodeURIComponent(m[1])
+      if (!ID_RE.test(id)) throw new HttpError(404, { error: 'Unknown run' })
       if (current?.id === id) {
         current.polls = (current.polls || 0) + 1
         emit()
         return { state: 'running' }
       }
       const record = finished.get(id) || state.records.find(r => r.id === id)
-      if (!record) throw new HttpError(404, { error: 'unknown run' })
+      if (!record) throw new HttpError(404, { error: 'Unknown run' })
       return { state: record.state, record }
     }
     if (method === 'GET' && path === '/history') {
-      // limit 1..100 (default 20), before: a run id, only older runs. Reply { items, next_before }.
+      // limit 1..100 (default 20), before: the id of a saved run, only older runs. Reply { items, next_before }.
       const limitText = query.get('limit')
+      if (limitText !== null && !(LIMIT_RE.test(limitText) && Number(limitText) >= 1 && Number(limitText) <= HISTORY_MAX_LIMIT)) {
+        throw new HttpError(400, { error: `limit must be an integer from 1 to ${HISTORY_MAX_LIMIT}` })
+      }
       const limit = limitText === null ? 20 : Number(limitText)
-      if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new HttpError(400, { error: 'limit must be a whole number from 1 to 100' })
       const before = query.get('before')
+      // The real backend asks whether the run's folder exists, which a running run has too.
+      if (before !== null && !(ID_RE.test(before) && (current?.id === before || finished.has(before) || state.records.some(r => r.id === before)))) {
+        throw new HttpError(400, { error: 'before must be the id of a saved run' })
+      }
       const older = before === null ? state.records : state.records.filter(r => r.id < before)
       const page = older.slice(0, limit)
       return { items: page.map(r => historyItem(r, state.files)), next_before: older.length > page.length && page.length ? page[page.length - 1].id : null }
@@ -698,8 +742,8 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
     if (method === 'GET' && (m = /^\/runs\/([^/]+)\/files\/([^/]+)$/.exec(path))) {
       const id = decodeURIComponent(m[1])
       const name = decodeURIComponent(m[2])
-      const file = state.files.get(`${id}/${name}`)
-      if (!file) throw new HttpError(404, { error: 'unknown file' })
+      const file = ID_RE.test(id) && FILE_RE.test(name) ? state.files.get(`${id}/${name}`) : null
+      if (!file) throw new HttpError(404, { error: 'Unknown file' })
       return { data_url: file.data_url, path: `/root/.hermes/plugin-data/image-gen/runs/${id}/${name}`, name, bytes: file.bytes }
     }
     if (method === 'GET' && path === '/quota') {
@@ -707,29 +751,46 @@ export function createFakeBackend({ now = () => new Date(), mode = 'manual', aut
       return r ? { ...r.quota, observed_at: r.created_at } : {}
     }
     if (method === 'POST' && path === '/saves') {
-      if (failSaves) throw new HttpError(500, { error: 'Could not write the file: OSError: No space left on device' })
-      const b = body || {}
+      // The checks of save_file, _clean_save_name and _decode_save, in their order and with their
+      // texts. The name is kept as sent: the tab sends a name it has cleaned the same way.
       const bad = (msg, status = 400) => {
         throw new HttpError(status, { error: msg })
       }
-      if (typeof b.name !== 'string' || typeof b.data_url !== 'string') bad('name and data_url are required')
-      if (/[/\\]/.test(b.name) || b.name === '.' || b.name === '..') bad('name must be a file name, without folders')
-      const m = SAVE_MIME_RE.exec(b.data_url)
-      if (!m) bad('data_url must be a base64 PNG, JPEG or WebP data URL')
-      const bytes = Math.floor((m[2].length * 3) / 4) - (m[2].endsWith('==') ? 2 : m[2].endsWith('=') ? 1 : 0)
-      if (bytes > SAVE_MAX_BYTES) bad('The image is larger than 25 MB', 413)
-      const ext = /\.([a-z]+)$/i.exec(b.name)?.[1]?.toLowerCase()
-      const sniffed = sniffBase64(m[2])
-      if (!ext || !SAVE_EXT_MIME[ext] || SAVE_EXT_MIME[ext] !== sniffed) bad('The name\'s extension must match the image type: .png, .jpg or .webp')
+      if (!isObject(body)) bad('The body must be a JSON object with name and data_url')
+      const b = body
+      if (typeof b.name !== 'string') bad('name must be text')
+      if (/[/\\]/.test(b.name) || ['', '.', '..'].includes(b.name.trim())) bad('name must be a file name, without folders')
+      const dot = b.name.lastIndexOf('.')
+      const extMime = dot >= 0 ? SAVE_EXT_MIME[b.name.slice(dot + 1).toLowerCase()] : undefined
+      if (!extMime) bad('name must end in .png, .jpg, .jpeg or .webp')
+      const stem = b.name.slice(0, dot).replace(/^\.+/, '').replace(/[ .]+$/, '')
+      if (!stem.slice(0, 180).replace(/[ .]+$/, '')) bad('name is empty once cleaned')
+      const value = b.data_url
+      if (typeof value !== 'string' || !value.includes(',')) bad('data_url must be a base64 data URL')
+      const comma = value.indexOf(',')
+      const header = value.slice(0, comma).trim().toLowerCase()
+      const data = value.slice(comma + 1)
+      if (!header.startsWith('data:image/') || !header.includes(';base64')) bad('data_url must be a base64 PNG, JPEG or WebP data URL')
+      const tooLarge = `The image is larger than ${SAVE_MAX_BYTES / (1024 * 1024)} MB`
+      if (data.length > (Math.floor(SAVE_MAX_BYTES / 3) + 2) * 4 + 64) bad(tooLarge, 413)
+      const b64 = data.trim()
+      const bytes = b64Length(b64)
+      if (bytes === null) bad('data_url is not valid base64')
+      if (bytes > SAVE_MAX_BYTES) bad(tooLarge, 413)
+      const sniffed = sniffBase64(b64)
+      if (!SAVE_KIND[sniffed]) bad('The image is not a PNG, JPEG or WebP')
+      if (sniffed !== extMime) bad(`The name's extension does not match the image, which is a ${SAVE_KIND[sniffed]}`)
+      if (failSaves) bad('Could not write the file: OSError: [Errno 28] No space left on device', 500)
       const id = (++saveCount).toString(16).padStart(32, '0')
-      const entry = { id, name: b.name, path: `/root/.hermes/plugin-data/image-gen/saves/${id}/${b.name}`, data_url: `data:${sniffed};base64,${m[2]}`, mime: sniffed, bytes, deleted: false }
+      const entry = { id, name: b.name, path: `/root/.hermes/plugin-data/image-gen/saves/${id}/${b.name}`, data_url: `data:${sniffed};base64,${b64}`, mime: sniffed, bytes, deleted: false }
       state.saves.set(id, entry)
       state.saveLog.push(entry)
       emit()
       return { id, path: entry.path, name: entry.name, bytes }
     }
     if (method === 'DELETE' && (m = /^\/saves\/([^/]+)$/.exec(path))) {
-      const entry = state.saves.get(decodeURIComponent(m[1]))
+      const id = decodeURIComponent(m[1])
+      const entry = SAVE_ID_RE.test(id) ? state.saves.get(id) : null
       if (!entry) throw new HttpError(404, { error: 'Unknown save' })
       state.saves.delete(entry.id)
       entry.deleted = true

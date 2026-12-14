@@ -84,4 +84,6 @@ arrow (a closed caret before the icon) in each collapsed strip. A scenario can r
 `buttons: 1` to take its picture during a drag, and `after` for the steps that follow the picture.
 
 Exit code 0 when every scenario reached its state, 1 when one did not, 2 for a harness failure.
+A page error fails the scenario it falls in, also one thrown after the scenario's picture, between
+two scenarios (it fails the next one) or after the last one (it fails the last one).
 A scenario reaching its state does not mean the layout is right: look at every screenshot.

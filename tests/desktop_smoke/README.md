@@ -16,6 +16,16 @@ Run, from the repository root:
 The plugin file is the first argument, else `IMAGE_GEN_PLUGIN`, else `desktop/plugin.js` in this
 repository. Exit code 0 when every check passes, 1 otherwise.
 
+A crash fails the run and the run always ends with its summary line. A throw or rejection in a
+handler, a timer or a promise nobody awaits is a failed check, and the run goes on; a throw in the
+test's own steps is a failed check and ends the run with exit code 1; so does a run whose steps
+stop before the last one. A watchdog thread stops a run that has not ended within
+`IMAGE_GEN_SMOKE_WATCHDOG_S` seconds (default 180), also one stuck in a loop: it prints a failed
+check and the summary of the checks so far and kills the process, which exits with code 137.
+
+The fake backend (`tests/layout/fake-backend.mjs`) answers each error case with the status and
+the error text of `dashboard/plugin_api.py`.
+
 The pull request workflow `.github/workflows/tests.yml` runs the same command with
 `HERMES_DESKTOP_SRC` pointing at a checkout of the newest commit on the Hermes repo's main branch.
 

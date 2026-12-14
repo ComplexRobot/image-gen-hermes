@@ -2254,14 +2254,24 @@ async function main() {
     for (const s of all) if (wanted.has(s.name) && s.needs && !wanted.has(s.needs)) changed = wanted.add(s.needs)
   }
   const list = all.filter(s => wanted.has(s.name))
+  // The page errors not reported yet. The count already read is kept in the page's own harness
+  // object, so a reload or a new Chromium, which starts a new one, starts again from its first error.
+  const takeErrors = p =>
+    p.evaluate('(() => { const H = window.__harness; if (!H) return []; const e = H.errors.slice(H.errorsRead || 0); H.errorsRead = H.errors.length; return e })()').catch(() => [])
+  const failWith = (entry, what, errors) => {
+    entry.status = 'failed'
+    entry.error = `${entry.error ? `${entry.error}; ` : ''}${what}: ${errors[0].split('\n')[0]}${errors.length > 1 ? ` (and ${errors.length - 1} more)` : ''}`
+  }
   let n = 0
   for (const sc of list) {
     n++
     const file = `${pad(n)}-${sc.name}.png`
     const notes = []
     const entry = { name: sc.name, file, status: 'ok', notes }
-    const errBefore = await page.evaluate('window.__harness ? window.__harness.errors.length : 0').catch(() => 0)
-    const pageBefore = page
+    // Errors from after the last scenario's last read: its picture and its `after` steps run in
+    // between, and the page's own timers.
+    const earlier = await takeErrors(page)
+    if (earlier.length) failWith(entry, 'page error before this scenario began', earlier)
     let clip
     let hold
     let after
@@ -2272,15 +2282,12 @@ async function main() {
       after = r?.after
     } catch (e) {
       entry.status = 'failed'
-      entry.error = e.message
+      entry.error = `${entry.error ? `${entry.error}; ` : ''}${e.message}`
     }
     try {
-      const H = await page.evaluate('({ errors: window.__harness.errors, stubs: [...new Set(window.__harness.stubs)], notReal: [...new Set(window.__harness.notReal)] })')
-      const newErrors = H.errors.slice(page === pageBefore ? errBefore : 0)
-      if (newErrors.length) {
-        entry.status = 'failed'
-        entry.error = `${entry.error ? `${entry.error}; ` : ''}page error: ${newErrors[0].split('\n')[0]}`
-      }
+      const newErrors = await takeErrors(page)
+      if (newErrors.length) failWith(entry, 'page error', newErrors)
+      const H = await page.evaluate('({ stubs: [...new Set(window.__harness.stubs)], notReal: [...new Set(window.__harness.notReal)] })')
       if (H.stubs.length) notes.push(`SDK parts used that the page only stubs: ${H.stubs.join(', ')}`)
       if (H.notReal.length) notes.push(`host members read that the real SDK lacks: ${H.notReal.join(', ')}`)
       const sc2 = await page.evaluate(P('scroller()')).catch(() => null)
@@ -2300,10 +2307,19 @@ async function main() {
         entry.error = `${entry.error ? `${entry.error}; ` : ''}after the picture: ${e.message}`
       }
     }
+    const late = await takeErrors(page)
+    if (late.length) failWith(entry, 'page error after the picture', late)
     report.scenarios.push(entry)
     log(`${entry.status === 'ok' ? 'OK  ' : 'FAIL'}  ${file}${entry.error ? `  — ${entry.error}` : ''}`)
     for (const note of notes) log(`        ${note}`)
     writeReport()
+  }
+  // A page error after the last scenario's last read fails that scenario.
+  const last = report.scenarios.at(-1)
+  const trailing = await takeErrors(page)
+  if (last && trailing.length) {
+    failWith(last, 'page error after the last scenario', trailing)
+    log(`FAIL  ${last.file}  — ${last.error}`)
   }
   if (page.consoleLines.length) report.problems.push(...page.consoleLines.map(l => `page ${l}`))
   writeReport()

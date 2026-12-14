@@ -13,6 +13,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
+import { Worker } from 'node:worker_threads'
 import { JSDOM } from 'jsdom'
 import { readSdkSurface, rewriteSpecifiers, staticPluginChecks } from './sdk-surface.mjs'
 
@@ -26,23 +27,91 @@ const EXPECTED_ROUTE = '/image-gen' // the fallback page's path
 const results = []
 const warnings = []
 const uncaught = []
+let watchdog = null
 function check(name, ok, detail = '') {
   results.push({ name, ok: Boolean(ok), detail })
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? ` — ${detail}` : ''}`)
+  watchdog?.postMessage({ ok: Boolean(ok), name })
   return Boolean(ok)
 }
-function finish() {
+let finished = false
+function summary() {
   for (const w of [...new Set(warnings)]) console.log(`NOTE  ${w}`)
   const failed = results.filter(r => !r.ok)
   console.log(failed.length ? `\nDESKTOP SMOKE FAILED: ${failed.length} of ${results.length} checks` : `\nDESKTOP SMOKE OK: ${results.length} checks`)
   try {
     fs.rmSync(tmpDir, { recursive: true, force: true })
   } catch {}
-  process.exit(failed.length ? 1 : 0)
+  return failed.length ? 1 : 0
+}
+function finish() {
+  if (finished) return
+  finished = true
+  process.exit(summary())
 }
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'image-gen-smoke-'))
-process.on('uncaughtException', e => uncaught.push(`uncaught: ${e?.stack || e}`))
-process.on('unhandledRejection', e => uncaught.push(`unhandled rejection: ${e?.stack || e}`))
+
+// Every crash fails the run, and the run always ends with its summary line.
+// - A throw or rejection in a handler, a timer or a promise nobody awaits is a failed check, and
+//   the run goes on. Node passes a rejection of the module's own top-level code to
+//   uncaughtException with the origin 'unhandledRejection' (a promise nobody awaits comes through
+//   the unhandledRejection event instead): the test's own steps have stopped, so the run ends.
+// - When the event loop runs dry before the last step, or something calls process.exit early,
+//   the run is failed with its summary.
+// - A watchdog thread ends a run that has not finished within IMAGE_GEN_SMOKE_WATCHDOG_S seconds
+//   (default 180), also when the main thread is stuck in a loop: it prints a failed check and the
+//   summary from the checks so far and kills the process, so the exit code is 137.
+const firstLines = (e, n = 3) => String(e?.stack || e).split('\n').slice(0, n).join(' | ')
+process.on('uncaughtException', (e, origin) => {
+  if (origin === 'unhandledRejection') {
+    uncaught.push(`top-level error: ${e?.stack || e}`)
+    check('the test runs its steps to the end without a top-level error', false, firstLines(e))
+    finish()
+    return
+  }
+  uncaught.push(`uncaught: ${e?.stack || e}`)
+  check('no uncaught exception', false, firstLines(e))
+})
+process.on('unhandledRejection', e => {
+  uncaught.push(`unhandled rejection: ${e?.stack || e}`)
+  check('no unhandled rejection', false, firstLines(e))
+})
+process.on('beforeExit', () => {
+  if (finished) return
+  check('the test runs its steps to the end', false, 'nothing was left to run before the last step: a step waited on a promise that never settles')
+  finish()
+})
+process.on('exit', code => {
+  if (finished) return
+  finished = true
+  check('the test runs its steps to the end', false, `process.exit(${code}) was called before the last step`)
+  summary()
+  process.exitCode = 1
+})
+{
+  const s = Number(process.env.IMAGE_GEN_SMOKE_WATCHDOG_S || 180)
+  watchdog = new Worker(
+    `const { parentPort, workerData } = require('node:worker_threads')
+    const fs = require('node:fs')
+    let passed = 0
+    let failed = 0
+    let last = 'none'
+    parentPort.on('message', m => {
+      m.ok ? passed++ : failed++
+      last = m.name
+    })
+    setTimeout(() => {
+      fs.writeSync(1, 'FAIL  the test ends within ' + workerData.s + ' s — stopped by the watchdog; the last check was: ' + last + '\\n')
+      fs.writeSync(1, '\\nDESKTOP SMOKE FAILED: ' + (failed + 1) + ' of ' + (passed + failed + 1) + ' checks\\n')
+      try {
+        fs.rmSync(workerData.tmpDir, { recursive: true, force: true })
+      } catch {}
+      process.kill(process.pid, 'SIGKILL')
+    }, workerData.s * 1000)`,
+    { eval: true, workerData: { s: Number.isFinite(s) && s > 0 ? s : 180, tmpDir } }
+  )
+  watchdog.unref()
+}
 
 // ---------------------------------------------------------------------------------------------
 // 1. static checks
@@ -750,8 +819,8 @@ const failedLine = text => text.split('\n').filter(l => /\bfailed: /.test(l)).po
   await settle(50)
   const line = failedLine(v.apiText())
   const o = v.output()
-  check('restarted dashboard: the resumed run shows as failed with the saved error', /failed: no reply, The dashboard stopped before the run ended\./.test(line), JSON.stringify(line))
-  check('restarted dashboard: the output section shows the saved error', /The dashboard stopped before the run ended/.test(o.text) && o.imgs === 0 && !o.download, `text ${JSON.stringify(o.text)}`)
+  check('restarted dashboard: the resumed run shows as failed with the saved error', /failed: no reply, The dashboard stopped before this run ended, so its reply was not saved\./.test(line), JSON.stringify(line))
+  check('restarted dashboard: the output section shows the saved error', /The dashboard stopped before this run ended, so its reply was not saved\./.test(o.text) && o.imgs === 0 && !o.download, `text ${JSON.stringify(o.text)}`)
   check('restarted dashboard: the pending run is cleared from storage', !('pendingRun' in v.ctx.store), Object.keys(v.ctx.store).join(', '))
   v.unmount()
 }
