@@ -418,7 +418,8 @@ function startDownload(file, suggestedName) {
     return
   }
 
-  void Promise.resolve(file.download(file.path, suggestedName)).catch(() => {})
+  // Settles when the app's save ends, so a caller can wait for it; never rejects.
+  return Promise.resolve(file.download(file.path, suggestedName)).catch(() => {})
 }
 
 const suggestedName = (id, name) => `image-gen-${id}${/\.[a-z0-9]+$/i.exec(String(name ?? ''))?.[0] ?? '.png'}`
@@ -1602,6 +1603,7 @@ function InputsSection() {
 
 function OutputActions() {
   const latest = useStore(S.latest)
+  const saving = useStore(savingStore)
 
   // The latest output's record, read when the image loads, names the download.
   useEffect(() => {
@@ -1619,7 +1621,7 @@ function OutputActions() {
     icon: 'cloud-download',
     label: 'Download',
     dataIg: 'output-download',
-    disabled: !latest.dataUrl && !latest.path,
+    disabled: (!latest.dataUrl && !latest.path) || Boolean(saving[String(latest.id ?? '')]),
     onClick: () => void saveImage(latest)
   })
 }
@@ -2050,6 +2052,9 @@ const SAMPLE_VALUES = {
 const downloadStore = createStore({ ...DEFAULT_DOWNLOAD })
 // Run records read in this session, by id: they name downloads and the live example.
 const recordCache = new Map()
+// The run ids whose image is being saved, as { [id]: true }: every Download button of such an
+// image is disabled, and a further press does nothing, until the save ends.
+const savingStore = createStore({})
 
 function normalizeDownload(raw) {
   const r = raw && typeof raw === 'object' ? raw : {}
@@ -2111,7 +2116,29 @@ function promptHash(text) {
 // A shape as a ratio with x between the numbers: 16:9 gives 16x9, an old record's portrait 2x3.
 const shapeText = aspect => String(ASPECT_ALIASES[aspect] ?? aspect ?? '').replace(':', 'x')
 
-// The named values of a record, or of a history item while its record is not read yet.
+// The start of a run from its id, YYYYMMDD-HHMMSS-<8 hex>, which the backend forms from its local
+// clock; read on the page's clock, so it matches created_at when both run in one time zone. Null
+// for an id of any other form.
+function runIdTime(id) {
+  const m = /^(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})-[0-9a-f]{8}$/.exec(String(id ?? ''))
+
+  if (!m) {
+    return null
+  }
+
+  const [y, mo, d, h, mi, s] = m.slice(1).map(Number)
+
+  if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || s > 59) {
+    return null
+  }
+
+  const t = new Date(y, mo - 1, d, h, mi, s).getTime()
+
+  return Number.isFinite(t) ? t : null
+}
+
+// The named values of a record, or of a history item while its record is not read yet, or of
+// { id } alone when neither is at hand; without created_at the date and time come from the id.
 function nameValues(source) {
   const id = String(source?.id ?? '')
   const hex = /-([0-9a-f]{8})$/.exec(id)?.[1]
@@ -2120,7 +2147,7 @@ function nameValues(source) {
   const inputs = Array.isArray(source?.inputs) ? source.inputs.length : source?.input_count
 
   return {
-    createdMs: parseTime(source?.created_at),
+    createdMs: parseTime(source?.created_at) ?? runIdTime(id),
     id,
     code: hex ? hex.slice(0, 6) : '',
     hash: typeof source?.prompt === 'string' ? promptHash(source.prompt) : '',
@@ -2301,21 +2328,48 @@ async function saveThroughBackend(blob, name) {
 }
 
 // One Download button press: { id, dataUrl, path, name, download } of an image whose run is `id`.
+// While a save of that image is under way a further press does nothing, and savingStore keeps its
+// Download buttons disabled until the save ends: saved, cancelled, failed or through the link.
 async function saveImage(image) {
+  const key = String(image?.id ?? '')
+
+  if (savingStore.get()[key]) {
+    return
+  }
+
+  savingStore.set(prev => ({ ...prev, [key]: true }))
+
+  try {
+    await saveImageOnce(image)
+  } finally {
+    savingStore.set(prev => {
+      const next = { ...prev }
+
+      delete next[key]
+
+      return next
+    })
+  }
+}
+
+async function saveImageOnce(image) {
   const settings = downloadStore.get()
   const record = recordCache.get(image.id) ?? (await ensureRecord(image.id))
-  const { base } = downloadName(settings, nameValues(record ?? { id: image.id }))
-  const gateway = why => {
+  // Without the record, the run's history item, and without that the run id, whose date and time
+  // nameValues reads, so the default name keeps its date.
+  const source = record ?? S.history.get().items.find(item => item.id === image.id) ?? { id: image.id }
+  const { base } = downloadName(settings, nameValues(source))
+  const gateway = async why => {
     if (image.path && typeof image.download === 'function') {
-      startDownload(image, suggestedName(image.id, image.name))
       notify('warning', `${why} The app saves it as ${image.name ?? 'output.png'}, without the name pattern and file type.`)
+      await startDownload(image, suggestedName(image.id, image.name))
     } else {
       notify('error', `${why} The image could not be saved.`)
     }
   }
 
   if (!image.dataUrl) {
-    gateway('The image data is not loaded.')
+    await gateway('The image data is not loaded.')
 
     return
   }
@@ -2340,7 +2394,7 @@ async function saveImage(image) {
       }
     }
   } catch {
-    gateway('The image data could not be read.')
+    await gateway('The image data could not be read.')
 
     return
   }
@@ -2358,7 +2412,7 @@ async function saveImage(image) {
   try {
     clickDownloadLink(blob, fileName)
   } catch {
-    gateway('The download link failed.')
+    await gateway('The download link failed.')
   }
 }
 
@@ -2798,6 +2852,9 @@ function DetailBlock({ icon, label, children }) {
 }
 
 function DetailBody({ detail }) {
+  // Read before the early returns, as a hook must be.
+  const saving = useStore(savingStore)
+
   if (detail.loading) {
     return jsxs('div', { className: 'ig-empty', children: [jsx(GlyphSpinner, {}, 's'), jsx('span', { children: 'Loading the run' }, 't')] })
   }
@@ -2835,7 +2892,7 @@ function DetailBody({ detail }) {
                     variant: 'secondary',
                     size: 'sm',
                     'data-ig': 'detail-download',
-                    disabled: !image?.dataUrl && !image?.path,
+                    disabled: (!image?.dataUrl && !image?.path) || Boolean(saving[String(record.id ?? '')]),
                     onClick: () => void saveImage({ ...image, id: record.id }),
                     children: [jsx(Icon, { name: 'cloud-download' }, 'i'), 'Download']
                   }),

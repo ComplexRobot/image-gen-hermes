@@ -150,6 +150,7 @@ const host = new Proxy(
   }
 )
 const downloads = []
+const downloadGate = { wait: null }
 const ns = standins.buildNamespace({
   exportNames: surface.exportNames,
   constants: surface.constants,
@@ -157,6 +158,8 @@ const ns = standins.buildNamespace({
     host,
     captureGatewayFileDownload: () => async (storedPath, suggestedName) => {
       downloads.push([storedPath, suggestedName])
+      // A check that needs a save to stay open sets this to a promise it resolves later.
+      if (downloadGate.wait) await downloadGate.wait
     }
   },
   onStub: name => unmodelled.add(name)
@@ -1215,6 +1218,124 @@ const areaIds = (v, area) => [...(v.q(`[data-ig-area="${area}"]`)?.querySelector
   document.removeEventListener('click', onLinkClick, true)
   URL.createObjectURL = urlApi.create
   URL.revokeObjectURL = urlApi.revoke
+}
+
+// D2 (round 3). A save under way: two fast presses of a Download button save once, and every
+// Download button of the image stays disabled until the save ends. A save whose run record cannot
+// be read still names the file with the run's date and time, from the history item or the run id.
+{
+  const p2 = n => String(n).padStart(2, '0')
+  const defaultName = r => {
+    const d = new Date(Date.parse(r.created_at))
+    return `${d.getFullYear()}-${p2(d.getMonth() + 1)}-${p2(d.getDate())}_${p2(d.getHours())}-${p2(d.getMinutes())}-${p2(d.getSeconds())}_${r.id.slice(-8, -2)}`
+  }
+  // The copy a user can see: none of its boxes hidden. The bar's buttons have a hidden copy when
+  // section bars are hidden, so a check never takes the first match blindly.
+  const shown = el => {
+    for (let e = el; e && e.nodeType === 1; e = e.parentElement) {
+      if (e.hidden || e.hasAttribute('inert')) return false
+      const cs = w.getComputedStyle(e)
+      if (cs.display === 'none' || cs.visibility === 'hidden') return false
+    }
+    return true
+  }
+  const outDl = () => [...document.querySelectorAll('[data-ig="output-download"]')]
+  const visibleOut = () => outDl().find(shown) ?? null
+
+  {
+    const backend = createFakeBackend({ mode: 'auto', autoMs: 80, newestDone: true })
+    const v = await mountView(backend)
+    const done = backend.state.records.find(r => r.state === 'done')
+    const posts = () => backend.log.filter(e => e.method === 'POST' && e.path === '/saves').length
+    // Two presses in a row on the element `button()` gives, with the gateway download held open
+    // until the state in between is read; `others()` are the image's other Download buttons.
+    const doublePress = async (button, others) => {
+      let release = () => {}
+      downloadGate.wait = new Promise(r => (release = r))
+      const p0 = posts()
+      const g0 = downloads.length
+      try {
+        const btn = button()
+        btn?.click()
+        btn?.click()
+        await waitUntil('the save to reach the gateway download', () => downloads.length > g0)
+        await settle(150)
+        const during = { posts: posts() - p0, gateway: downloads.length - g0, pressed: btn ? btn.disabled : 'no button', others: others().map(b => b.disabled) }
+        release()
+        downloadGate.wait = null
+        await waitUntil('the buttons to come back', () => button() && !button().disabled && others().every(b => !b.disabled))
+        await waitUntil('the delete of the temporary file', () => backend.state.saveLog.at(-1)?.deleted)
+        await settle(50)
+        const after = { posts: posts() - p0, gateway: downloads.length - g0, pressed: button()?.disabled ?? 'no button', others: others().map(b => b.disabled) }
+        return { during, after }
+      } finally {
+        release()
+        downloadGate.wait = null
+      }
+    }
+    const once = r =>
+      r.during.posts === 1 && r.during.gateway === 1 && r.during.pressed === true && r.during.others.every(d => d === true) && r.after.posts === 1 && r.after.gateway === 1 && r.after.pressed === false && r.after.others.every(d => d === false)
+
+    await waitUntil('the visible Download button, enabled', () => v.output().imgs > 0 && visibleOut() && !visibleOut().disabled)
+    const r1 = await doublePress(visibleOut, outDl)
+    check(
+      'download: two fast presses of the output Download save once (one upload, one gateway download), with every Download button of the image disabled until the save ends',
+      once(r1) && outDl().length > 0,
+      `${outDl().length} output Download buttons; ${JSON.stringify(r1)}`
+    )
+
+    // The detail view's Download for the same run, with the output's buttons for the same image.
+    await waitUntil('the history row', () => v.q(`[data-run-id="${done.id}"]`))
+    v.q(`[data-run-id="${done.id}"]`)?.click()
+    const detailDl = () => document.querySelector('[role=dialog] [data-ig="detail-download"]')
+    await waitUntil('the detail Download button, enabled', () => detailDl() && !detailDl().disabled)
+    const r2 = await doublePress(detailDl, outDl)
+    check(
+      "download: two fast presses of the detail view's Download save once, with the output's Download buttons for the same image disabled too until the save ends",
+      once(r2),
+      JSON.stringify(r2)
+    )
+    v.q('[role=dialog] [data-slot="dialog-close-button"]')?.click()
+    await waitUntil('no detail view', () => !detailDl())
+    check('pass D2: the view renders without errors', v.errors.length === 0, v.errors[0]?.split('\n')[0] ?? '')
+    v.unmount()
+  }
+
+  // The record cannot be read (GET /runs/{id} fails) at the save. With the history item at hand
+  // the name takes its date; with a history item that has no date, the run id's.
+  for (const [label, stripDates] of [
+    ['the history item', false],
+    ['the run id', true]
+  ]) {
+    const backend = createFakeBackend({ mode: 'auto', autoMs: 80, newestDone: true })
+    const done = backend.state.records.find(r => r.state === 'done')
+    const realRest = backend.rest
+    let refused = 0
+    backend.rest = async (p, opts) => {
+      if (String(p) === `/runs/${encodeURIComponent(done.id)}`) {
+        refused++
+        throw Object.assign(new Error('HTTP 500: the record cannot be read'), { statusCode: 500 })
+      }
+      const reply = await realRest(p, opts)
+      if (stripDates && String(p).startsWith('/history') && Array.isArray(reply?.items)) for (const item of reply.items) delete item.created_at
+      return reply
+    }
+    const v = await mountView(backend)
+    await waitUntil('the visible Download button, enabled', () => v.output().imgs > 0 && visibleOut() && !visibleOut().disabled)
+    const g0 = downloads.length
+    const before = refused
+    visibleOut()?.click()
+    await waitUntil('the gateway download and the delete of its file', () => downloads.length === g0 + 1 && backend.state.saveLog.at(-1)?.deleted)
+    await settle(50)
+    const s = backend.state.saveLog.at(-1)
+    const want = `${defaultName(done)}.png`
+    check(
+      `download: when the run's record cannot be read, the default name takes the run's date and time from ${label}`,
+      refused > before && s?.name === want && downloads.at(-1)?.[1] === want,
+      `record reads refused ${refused} (${refused - before} at the save); sent ${JSON.stringify(s?.name)}, expected ${JSON.stringify(want)}`
+    )
+    v.unmount()
+  }
 }
 {
   const off = passCBackends.flatMap(b => b.offContract)
