@@ -1362,6 +1362,46 @@ function scenarios(ctx) {
         if (problems.length) throw new Error(problems.join('; '))
       }
     },
+    // The prompt box's own corner handle, dragged down 120 px with the pointer, makes the box taller:
+    // in the middle area, then again after the Prompt section's corner is dragged (which gives the
+    // section a saved height), and the same two with Prompt docked in the left sidebar.
+    {
+      name: 'prompt-box-resize',
+      async run(page, notes) {
+        await load(page, url)
+        await openView(page, notes)
+        await viewReady(page)
+        const problems = []
+        const check = async where => {
+          const problem = await dragPromptCorner(page, where, notes)
+          if (problem) problems.push(problem)
+        }
+        const resizeSection = async (dx, where) => {
+          const before = await page.evaluate(`${P('sections()')}.list.find(s => s.key === 'prompt').rect`)
+          const from = await page.evaluate(P(`point('resize', 'prompt')`))
+          if (!from) throw new Error(`${where}: no resize handle on the Prompt section`)
+          await page.drag(from, { x: from.x + dx, y: from.y + 80 }, 12)
+          const after = await page.waitFor(
+            `${where}: the Prompt section to change size`,
+            `(() => { const r = ${P('sections()')}.list.find(s => s.key === 'prompt').rect; return Math.abs(r.h - ${before.h}) > 40 && r })()`,
+            3000
+          )
+          notes.push(`${where}: Prompt section corner dragged by ${dx}, 80 with the pointer: ${before.w}x${before.h} -> ${after.w}x${after.h}`)
+        }
+        await check('in the middle')
+        await resizeSection(-40, 'in the middle')
+        await check('in the middle, section resized')
+        const tab = await tabBox(page)
+        const from = await page.evaluate(P(`point('drag', 'prompt')`))
+        await page.drag(from, { x: tab.left - 40, y: Math.round(tab.top + tab.height / 2) })
+        await page.waitFor('Prompt to dock in the left sidebar', `${areaOf('prompt')} === 'left'`, 3000)
+        notes.push('Prompt dragged by its bar to the left sidebar')
+        await check('docked in the left sidebar')
+        await resizeSection(60, 'docked in the left sidebar')
+        await check('docked in the left sidebar, section resized')
+        if (problems.length) throw new Error(problems.join('; '))
+      }
+    },
     // Both sidebars collapsed to rails of icons, the quota's small ring and percentage in place of
     // its icon; API output dropped on the right rail leaves the rail collapsed.
     {
@@ -1894,6 +1934,30 @@ function jsonColourProblem(c, wanted) {
     seen.set(v, k)
   }
   return null
+}
+
+// The visible prompt box: its size, its resize style, its bottom-right corner 4 px in (where the
+// browser draws the box's own resize handle) and the element on top at that point.
+const PROMPT_BOX = `(() => {
+  const el = [...document.querySelectorAll('[data-harness-workspace] [data-ig="prompt"]')].find(e => e.getClientRects().length)
+  if (!el) return null
+  el.scrollIntoView({ block: 'nearest' })
+  const r = el.getBoundingClientRect()
+  const x = Math.round(r.right - 4)
+  const y = Math.round(r.bottom - 4)
+  const hit = document.elementFromPoint(x, y)
+  const name = n => n.tagName.toLowerCase() + (n.getAttribute('data-ig') ? '[data-ig=' + n.getAttribute('data-ig') + ']' : '') + (typeof n.className === 'string' && n.className ? '.' + n.className.trim().split(/\\s+/).slice(0, 3).join('.') : '')
+  return { x, y, w: Math.round(r.width), h: Math.round(r.height), resize: getComputedStyle(el).resize, top: hit === el ? 'the box' : hit ? name(hit) : 'nothing' }
+})()`
+
+// Drag the prompt box's corner handle down 120 px with the pointer. Returns a problem or null.
+async function dragPromptCorner(page, where, notes) {
+  const box = await page.waitFor('the prompt box', PROMPT_BOX, 3000)
+  await page.drag({ x: box.x, y: box.y }, { x: box.x, y: box.y + 120 }, 12)
+  await sleep(200)
+  const after = await page.evaluate(PROMPT_BOX)
+  notes.push(`${where}: box ${box.w}x${box.h}, resize ${box.resize}, on top at its corner ${box.top}; corner dragged down 120 px with the pointer: ${after.w}x${after.h}`)
+  return after.h - box.h > 60 ? null : `${where}: dragging the prompt box's corner down 120 px left its height at ${after.h}px (was ${box.h}px; on top at the corner: ${box.top})`
 }
 
 // Click the history row of the first canned run `predicate` matches and wait for its detail view

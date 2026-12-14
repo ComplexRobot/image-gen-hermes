@@ -3746,8 +3746,8 @@ const CSS = `
 .ig-resize{position:absolute;right:0;bottom:0;width:16px;height:16px;cursor:nwse-resize;touch-action:none}
 .ig-resize::after{content:"";position:absolute;right:3px;bottom:3px;width:6px;height:6px;border-right:2px solid var(--ui-stroke-secondary);border-bottom:2px solid var(--ui-stroke-secondary);border-bottom-right-radius:2px}
 .ig-resize:hover::after{border-color:var(--ui-accent)}
-.ig-prompt{display:flex;flex-direction:column;gap:8px;flex:1 1 auto;min-height:0}
-.ig-textarea{width:100%;box-sizing:border-box;flex:1 1 auto;min-height:96px;resize:vertical}
+.ig-prompt{display:flex;flex-direction:column;gap:8px;flex:1 0 auto;min-height:0}
+.ig-textarea{width:100%;box-sizing:border-box;flex:1 0 auto;min-height:96px;resize:vertical}
 .ig-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .ig-warn{display:inline-flex;align-items:center;color:var(--ui-status-warning,var(--ui-text-tertiary));cursor:help;border-radius:3px}
 .ig-suggest{display:flex;align-items:center;gap:4px;min-width:0;color:var(--ui-text-tertiary)}
