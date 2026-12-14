@@ -3293,7 +3293,6 @@ function ImageGenView() {
   const geo = useRef(null)
   // While a section is dragged: { id, w, h, left, top, flex, target: { area, index, edge } }.
   const [drag, setDrag] = useState(null)
-  const [live, setLive] = useState(null) // { id, side, w, h } while a resize is under way
   const tabW = useWidth(tabRef)
 
   useEffect(() => {
@@ -3303,7 +3302,7 @@ function ImageGenView() {
   }, [])
 
   const ids = { main: areaIds(layout, 'main'), left: areaIds(layout, 'left'), right: areaIds(layout, 'right') }
-  const sideWidth = side => (live?.side === side ? live.w : layout.sidebars[side].width)
+  const sideWidth = side => layout.sidebars[side].width
   const openWidth = SIDES.reduce((sum, side) => sum + (ids[side].length > 0 && !layout.sidebars[side].collapsed ? sideWidth(side) : 0), 0)
   // Narrower than the open sidebars plus room for the middle: they draw as rails, and the saved
   // state stays as it is. An empty sidebar a drag is about to fill counts as open too.
@@ -3582,23 +3581,62 @@ function ImageGenView() {
       : Math.max(MIN_W, grid.current?.getBoundingClientRect().width ?? startW)
     let latest = null
 
+    // While the pointer moves, only the resized section (and a docked one's sidebar) changes: the
+    // live size goes straight onto their style, as the section drag moves its section, so the rest
+    // of the page does not render again. The size is saved once, on release. What the view had set
+    // is put back first, so the saved size renders through the view's own props.
+    const aside = side ? section.closest('[data-ig-area]') : null
+    const root = section.closest('.ig-root')
+    const before = {
+      flex: section.style.flex,
+      height: body.style.height,
+      hadHeight: body.classList.contains('has-height'),
+      asideWidth: aside?.style.width,
+      rootDragging: root?.classList.contains('is-dragging')
+    }
+
+    root?.classList.add('is-dragging')
+
+    const show = size => {
+      body.style.height = `${size.h}px`
+      body.classList.add('has-height')
+
+      if (aside) {
+        aside.style.width = `${size.w}px`
+      } else {
+        section.style.flex = middleFlex(SECTION_BY_ID[id], size)
+      }
+    }
+
+    const restore = () => {
+      section.style.flex = before.flex
+      body.style.height = before.height
+      body.classList.toggle('has-height', before.hadHeight)
+
+      if (aside) {
+        aside.style.width = before.asideWidth
+      }
+
+      if (!before.rootDragging) {
+        root?.classList.remove('is-dragging')
+      }
+    }
+
     const move = e => {
       const dx = (e.clientX - startX) * (side === 'right' ? -1 : 1)
 
       latest = {
-        id,
-        side,
         w: Math.round(Math.max(MIN_W, Math.min(maxW, startW + dx))),
         h: Math.round(Math.max(MIN_H, Math.min(MAX_SIZE, startH + e.clientY - startY)))
       }
-      setLive(latest)
+      show(latest)
     }
 
     const up = () => {
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', up)
       window.removeEventListener('pointercancel', up)
-      setLive(null)
+      restore()
 
       if (latest && side) {
         setDockedSize(id, side, latest.w, latest.h)
@@ -3658,7 +3696,7 @@ function ImageGenView() {
                 def,
                 collapsed,
                 hideBars,
-                size: live?.id === id ? live : layout.sizes[id],
+                size: layout.sizes[id],
                 docked: area === 'main' ? null : area,
                 drag: sectionDrag,
                 onHeaderPointerDown,
@@ -3694,7 +3732,7 @@ function ImageGenView() {
       jsxs(
         'div',
         {
-          className: cx('ig-root', (drag || live) && 'is-dragging', hideBars && 'ig-bars-hidden'),
+          className: cx('ig-root', drag && 'is-dragging', hideBars && 'ig-bars-hidden'),
           'data-plugin': ID,
           'data-bars': hideBars ? 'hidden' : 'shown',
           children: [

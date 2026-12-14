@@ -1817,8 +1817,159 @@ function scenarios(ctx) {
         const r = await page.evaluate(`(() => { const s = document.querySelector('[data-section="api"]'); s.scrollIntoView({ block: 'nearest' }); const b = s.querySelector('[data-ig="api-log"]'); b.scrollTop = 0; const r = s.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) } })()`)
         return { clip: { x: Math.max(0, r.x - 8), y: Math.max(0, r.y - 8), width: r.w + 16, height: r.h + 16, scale: 2 } }
       }
+    },
+    // A section's corner resize with every history run listed: while the pointer moves only the
+    // resized section changes (no other section's content and not the view itself renders again,
+    // and the history list's DOM is untouched), and on release the size the pointer asked for is
+    // saved. Prompt is resized in the middle (its width and height), then docked in the left
+    // sidebar (the sidebar's width and its height).
+    {
+      name: 'resize-renders-once',
+      async run(page, notes) {
+        const { identifier } = await page.send('Page.addScriptToEvaluateOnNewDocument', { source: RENDER_COUNTER })
+        try {
+          await load(page, url)
+          await openView(page, notes)
+          await viewReady(page)
+          const total = await page.evaluate('window.__harness.backend.state.records.length')
+          const h0 = await page.waitFor('the first history page with Show more', `(() => { const h = ${P('history()')}; return h && h.ids.length === 20 && h.more && h })()`, 5000)
+          await page.click(h0.more)
+          await page.waitFor('every run in the history list', `(() => { const h = ${P('history()')}; return h && h.ids.length === ${total} && !h.more })()`, 5000)
+          await settle(page)
+          if (!(await page.evaluate('window.__igRenders?.injected === true'))) throw new Error('React did not connect to the render counter')
+          notes.push(`history loaded: ${total} runs listed`)
+          const problems = []
+          problems.push(...(await resizeWatched(page, notes, 'in the middle', -60, 90)))
+          const tab = await tabBox(page)
+          const from = await page.evaluate(P(`point('drag', 'prompt')`))
+          if (!from) throw new Error('no drag handle on the Prompt section')
+          await page.drag(from, { x: tab.left - 40, y: Math.round(tab.top + tab.height / 2) })
+          await page.waitFor('Prompt to dock in the left sidebar', `${areaOf('prompt')} === 'left'`, 3000)
+          await settle(page)
+          notes.push('Prompt dragged by its bar to the left sidebar')
+          problems.push(...(await resizeWatched(page, notes, 'docked in the left sidebar', 60, 80)))
+          if (problems.length) throw new Error(problems.join('; '))
+        } finally {
+          await page.send('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+        }
+      }
     }
   ]
+}
+
+// A stand-in React DevTools hook, put in the page before React loads: it counts, by component
+// name, the function components that rendered in each commit. A subtree React skipped keeps its
+// old child fibers, so the walk does not go into it.
+const RENDER_COUNTER = `(() => {
+  const state = { injected: false, commits: 0, counts: {} }
+  window.__igRenders = state
+  window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
+    supportsFiber: true,
+    isDisabled: false,
+    renderers: new Map(),
+    inject(internals) { state.injected = true; this.renderers.set(1, internals); return 1 },
+    checkDCE() {},
+    onScheduleFiberRoot() {},
+    onCommitFiberUnmount() {},
+    onPostCommitFiberRoot() {},
+    onCommitFiberRoot(id, root) {
+      state.commits++
+      const stack = [root.current]
+      while (stack.length) {
+        const f = stack.pop()
+        if (typeof f.type === 'function' && (f.flags & 1)) {
+          const name = (f.type.displayName || f.type.name || '?').replace(/\\d+$/, '')
+          state.counts[name] = (state.counts[name] || 0) + 1
+        }
+        if (f.sibling) stack.push(f.sibling)
+        if (f.child && !(f.alternate && f.alternate.child === f.child)) stack.push(f.child)
+      }
+    }
+  }
+})()`
+
+// The content of the sections that are not resized (Image quota left out: its clock renders it
+// every 5 s), and the view that holds them all.
+const OTHER_RENDERS = ['ImageGenView', 'InputsSection', 'OutputSection', 'ApiSection', 'HistorySection']
+
+// Drag the Prompt section's corner by (dx, dy) with the pointer in 12 steps and hold it: count the
+// renders and the history list's DOM changes over the moves, read the live size, release, and
+// check the saved and drawn size against what the pointer asked for. Returns the problems found.
+async function resizeWatched(page, notes, where, dx, dy) {
+  const problems = []
+  const start = await page.waitFor(
+    `${where}: the Prompt section's corner handle`,
+    `(() => {
+      const sec = document.querySelector('[data-harness-workspace] [data-section="prompt"]')
+      const handle = sec?.querySelector('[data-ig="resize"]')
+      const body = sec?.querySelector('.ig-body')
+      if (!handle || !body) return null
+      handle.scrollIntoView({ block: 'nearest' })
+      const r = handle.getBoundingClientRect()
+      const x = Math.round(r.left + r.width / 2), y = Math.round(r.top + r.height / 2)
+      const top = document.elementFromPoint(x, y)
+      const area = sec.closest('[data-ig-area]')
+      const side = area.getAttribute('data-ig-area')
+      const grid = document.querySelector('[data-harness-workspace] .ig-grid')
+      return { x, y, onTop: Boolean(top && handle.contains(top)), topIs: top ? top.tagName.toLowerCase() + '.' + top.className : 'nothing', side, w: side === 'main' ? sec.getBoundingClientRect().width : area.getBoundingClientRect().width, h: body.getBoundingClientRect().height, gridW: grid.getBoundingClientRect().width }
+    })()`,
+    3000
+  )
+  if (!start.onTop) return [`${where}: the corner handle is not the element on top at its centre (${start.topIs})`]
+  const want = { w: Math.round(Math.max(200, start.side === 'main' ? Math.min(start.gridW, start.w + dx) : start.w + dx)), h: Math.round(Math.max(60, start.h + dy)) }
+  await page.evaluate(`(() => {
+    const R = window.__igRenders
+    R.commits = 0
+    R.counts = {}
+    const list = document.querySelector('[data-harness-workspace] [data-section="history"] .ig-body')
+    window.__igHistoryMutations = 0
+    window.__igHistoryObserver?.disconnect()
+    window.__igHistoryObserver = new MutationObserver(m => { window.__igHistoryMutations += m.length })
+    window.__igHistoryObserver.observe(list, { subtree: true, childList: true, attributes: true, characterData: true })
+    return true
+  })()`)
+  await page.mouse('mouseMoved', start.x, start.y)
+  await page.mouse('mousePressed', start.x, start.y, 1)
+  const steps = 12
+  for (let i = 1; i <= steps; i++) {
+    await page.mouse('mouseMoved', Math.round(start.x + (dx * i) / steps), Math.round(start.y + (dy * i) / steps), 1)
+    await sleep(20)
+  }
+  await page.frames()
+  const mid = await page.evaluate(`(() => {
+    const sec = document.querySelector('[data-harness-workspace] [data-section="prompt"]')
+    const area = sec.closest('[data-ig-area]')
+    const w = ${J(start.side)} === 'main' ? sec.getBoundingClientRect().width : area.getBoundingClientRect().width
+    window.__igHistoryObserver.takeRecords().forEach(() => window.__igHistoryMutations++)
+    return { w: Math.round(w), h: Math.round(sec.querySelector('.ig-body').getBoundingClientRect().height), commits: window.__igRenders.commits, counts: { ...window.__igRenders.counts }, mutations: window.__igHistoryMutations }
+  })()`)
+  await page.mouse('mouseReleased', start.x + dx, start.y + dy, 0)
+  await page.evaluate('(window.__igHistoryObserver?.disconnect(), true)')
+  const saved = await page.waitFor(
+    `${where}: the resized size to be saved`,
+    `(() => { const l = JSON.parse(localStorage.getItem(${J(LAYOUT_KEY)}) || 'null'); const s = l?.sizes?.prompt; const w = ${J(start.side)} === 'main' ? s?.w : l?.sidebars?.[${J(start.side)}]?.width; return s && s.h === ${want.h} && w === ${want.w} ? { w, h: s.h } : null })()`,
+    3000
+  ).catch(async () => {
+    const l = await savedLayout(page)
+    problems.push(`${where}: saved ${J({ size: l?.sizes?.prompt, sidebar: l?.sidebars?.[start.side] })}, the pointer asked for ${want.w}x${want.h}`)
+    return null
+  })
+  await page.frames()
+  const drawn = await page.evaluate(`(() => {
+    const sec = document.querySelector('[data-harness-workspace] [data-section="prompt"]')
+    const area = sec.closest('[data-ig-area]')
+    const w = ${J(start.side)} === 'main' ? sec.getBoundingClientRect().width : area.getBoundingClientRect().width
+    return { w: Math.round(w), h: Math.round(sec.querySelector('.ig-body').getBoundingClientRect().height) }
+  })()`)
+  const others = OTHER_RENDERS.filter(n => mid.counts[n]).map(n => `${n} ${mid.counts[n]}`)
+  notes.push(
+    `${where}: corner dragged by ${dx}, ${dy} in ${steps} moves from ${Math.round(start.w)}x${Math.round(start.h)}; while held: ${mid.w}x${mid.h}, ${mid.commits} React commits, renders ${J(mid.counts)}, history list DOM changes ${mid.mutations}; asked ${want.w}x${want.h}, saved ${saved ? `${saved.w}x${saved.h}` : 'not as asked'}, drawn ${drawn.w}x${drawn.h}`
+  )
+  if (others.length) problems.push(`${where}: during the moves other sections or the view rendered again: ${others.join(', ')}`)
+  if (mid.mutations) problems.push(`${where}: the history list's DOM changed ${mid.mutations} times during the moves`)
+  if (Math.abs(mid.w - want.w) > 1 || Math.abs(mid.h - want.h) > 1) problems.push(`${where}: while held the section is ${mid.w}x${mid.h}, the pointer asks for ${want.w}x${want.h}`)
+  if (Math.abs(drawn.w - want.w) > 1 || Math.abs(drawn.h - want.h) > 1) problems.push(`${where}: after release the section is drawn ${drawn.w}x${drawn.h}, saved ${want.w}x${want.h}`)
+  return problems
 }
 
 // ---------------------------------------------------------------------------------------------
