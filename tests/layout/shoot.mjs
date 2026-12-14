@@ -1362,9 +1362,11 @@ function scenarios(ctx) {
         if (problems.length) throw new Error(problems.join('; '))
       }
     },
-    // The prompt box's own corner handle, dragged down 120 px with the pointer, makes the box taller:
-    // in the middle area, then again after the Prompt section's corner is dragged (which gives the
-    // section a saved height), and the same two with Prompt docked in the left sidebar.
+    // The prompt box's own corner handle, dragged with the pointer, makes the box smaller (up 60 px),
+    // larger (down 120 px) and smaller again right after (up 120 px), with the controls under it
+    // following: in the middle area, then again after the Prompt section's corner is dragged
+    // (which gives the section a saved height), and the same two with Prompt docked in the left
+    // sidebar.
     {
       name: 'prompt-box-resize',
       async run(page, notes) {
@@ -1372,12 +1374,16 @@ function scenarios(ctx) {
         await openView(page, notes)
         await viewReady(page)
         const problems = []
-        const check = async where => {
-          const problem = await dragPromptCorner(page, where, notes)
-          if (problem) problems.push(problem)
+        const check = async (where, shots) => {
+          for (const [dy, shot] of [[-60], [120, shots && 'enlarged'], [-120, shots && 'shrunk']]) {
+            const problem = await dragPromptCorner(page, where, notes, dy)
+            if (problem) problems.push(problem)
+            if (shot) await page.screenshot(path.join(runDir, `prompt-box-${shots}-${shot}.png`))
+          }
         }
         const resizeSection = async (dx, where) => {
           const before = await page.evaluate(`${P('sections()')}.list.find(s => s.key === 'prompt').rect`)
+          const boxBefore = await page.evaluate(PROMPT_BOX)
           const from = await page.evaluate(P(`point('resize', 'prompt')`))
           if (!from) throw new Error(`${where}: no resize handle on the Prompt section`)
           await page.drag(from, { x: from.x + dx, y: from.y + 80 }, 12)
@@ -1386,9 +1392,12 @@ function scenarios(ctx) {
             `(() => { const r = ${P('sections()')}.list.find(s => s.key === 'prompt').rect; return Math.abs(r.h - ${before.h}) > 40 && r })()`,
             3000
           )
-          notes.push(`${where}: Prompt section corner dragged by ${dx}, 80 with the pointer: ${before.w}x${before.h} -> ${after.w}x${after.h}`)
+          await sleep(200)
+          const box = await page.evaluate(PROMPT_BOX)
+          notes.push(`${where}: Prompt section corner dragged by ${dx}, 80 with the pointer: ${before.w}x${before.h} -> ${after.w}x${after.h}; prompt box ${boxBefore.h} -> ${box.h} px high, Generate ${box.genGap} px under it`)
+          if (!box.genReach) problems.push(`${where}: after the section was resized, Generate is not reachable (on top at its middle: ${box.genTop})`)
         }
-        await check('in the middle')
+        await check('in the middle', 'middle')
         await resizeSection(-40, 'in the middle')
         await check('in the middle, section resized')
         const tab = await tabBox(page)
@@ -1398,7 +1407,7 @@ function scenarios(ctx) {
         notes.push('Prompt dragged by its bar to the left sidebar')
         await check('docked in the left sidebar')
         await resizeSection(60, 'docked in the left sidebar')
-        await check('docked in the left sidebar, section resized')
+        await check('docked in the left sidebar, section resized', 'docked-resized')
         if (problems.length) throw new Error(problems.join('; '))
       }
     },
@@ -1957,28 +1966,59 @@ function jsonColourProblem(c, wanted) {
   return null
 }
 
-// The visible prompt box: its size, its resize style, its bottom-right corner 4 px in (where the
-// browser draws the box's own resize handle) and the element on top at that point.
+// The visible prompt box: its size, its resize style, its smallest height and that height in
+// lines, its bottom-right corner 4 px in (where the browser draws the box's own resize handle) and
+// the element on top at that point; the gap from its bottom to the Generate button of its section
+// and whether that button or its row (a disabled button lets the pointer through) is on top at its
+// middle once scrolled into view.
 const PROMPT_BOX = `(() => {
   const el = [...document.querySelectorAll('[data-harness-workspace] [data-ig="prompt"]')].find(e => e.getClientRects().length)
   if (!el) return null
+  const name = n => n.tagName.toLowerCase() + (n.getAttribute('data-ig') ? '[data-ig=' + n.getAttribute('data-ig') + ']' : '') + (typeof n.className === 'string' && n.className ? '.' + n.className.trim().split(/\\s+/).slice(0, 3).join('.') : '')
+  const gen = el.closest('[data-ig-section]')?.querySelector('[data-ig="generate"]')
+  let genReach = false
+  let genTop = 'no Generate button'
+  if (gen) {
+    gen.scrollIntoView({ block: 'nearest' })
+    const g = gen.getBoundingClientRect()
+    const at = document.elementFromPoint(Math.round(g.left + g.width / 2), Math.round(g.top + g.height / 2))
+    genReach = !!at && (gen.parentElement ?? gen).contains(at)
+    genTop = at ? name(at) : 'nothing'
+  }
   el.scrollIntoView({ block: 'nearest' })
   const r = el.getBoundingClientRect()
   const x = Math.round(r.right - 4)
   const y = Math.round(r.bottom - 4)
   const hit = document.elementFromPoint(x, y)
-  const name = n => n.tagName.toLowerCase() + (n.getAttribute('data-ig') ? '[data-ig=' + n.getAttribute('data-ig') + ']' : '') + (typeof n.className === 'string' && n.className ? '.' + n.className.trim().split(/\\s+/).slice(0, 3).join('.') : '')
-  return { x, y, w: Math.round(r.width), h: Math.round(r.height), resize: getComputedStyle(el).resize, top: hit === el ? 'the box' : hit ? name(hit) : 'nothing' }
+  const cs = getComputedStyle(el)
+  const min = parseFloat(cs.minHeight) || 0
+  const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) + parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth)
+  const lh = parseFloat(cs.lineHeight) || parseFloat(cs.fontSize) * 1.2
+  return {
+    x, y, w: Math.round(r.width), h: Math.round(r.height), resize: cs.resize, min: Math.round(min), minLines: Math.round(((min - pad) / lh) * 10) / 10,
+    top: hit === el ? 'the box' : hit ? name(hit) : 'nothing',
+    genGap: gen ? Math.round(gen.getBoundingClientRect().top - r.bottom) : null, genReach, genTop
+  }
 })()`
 
-// Drag the prompt box's corner handle down 120 px with the pointer. Returns a problem or null.
-async function dragPromptCorner(page, where, notes) {
+// Drag the prompt box's corner handle `dy` px down (up when negative) with the pointer. The box must
+// end at its old height plus `dy`, or at its smallest height when that is more, the Generate button
+// must keep its distance under the box and stay reachable, and the smallest height must be a few
+// lines. Returns a problem or null.
+async function dragPromptCorner(page, where, notes, dy) {
   const box = await page.waitFor('the prompt box', PROMPT_BOX, 3000)
-  await page.drag({ x: box.x, y: box.y }, { x: box.x, y: box.y + 120 }, 12)
+  await page.drag({ x: box.x, y: box.y }, { x: box.x, y: box.y + dy }, 12)
   await sleep(200)
   const after = await page.evaluate(PROMPT_BOX)
-  notes.push(`${where}: box ${box.w}x${box.h}, resize ${box.resize}, on top at its corner ${box.top}; corner dragged down 120 px with the pointer: ${after.w}x${after.h}`)
-  return after.h - box.h > 60 ? null : `${where}: dragging the prompt box's corner down 120 px left its height at ${after.h}px (was ${box.h}px; on top at the corner: ${box.top})`
+  const want = Math.max(box.min, box.h + dy)
+  const how = dy < 0 ? `up ${-dy}` : `down ${dy}`
+  notes.push(`${where}: box ${box.w}x${box.h} (smallest ${box.min} px, ${box.minLines} lines), resize ${box.resize}, on top at its corner ${box.top}; corner dragged ${how} px with the pointer: ${after.w}x${after.h}, Generate ${box.genGap} -> ${after.genGap} px under it`)
+  const problems = []
+  if (Math.abs(after.h - want) > 6) problems.push(`dragging the prompt box's corner ${how} px left its height at ${after.h}px (was ${box.h}px, wanted ${want}px; on top at the corner: ${box.top})`)
+  if (box.minLines > 4) problems.push(`the prompt box's smallest height is ${box.min}px, ${box.minLines} lines`)
+  if (after.genGap === null || Math.abs(after.genGap - box.genGap) > 2) problems.push(`Generate moved from ${box.genGap} to ${after.genGap} px under the box`)
+  if (!after.genReach) problems.push(`Generate is not reachable (on top at its middle: ${after.genTop})`)
+  return problems.length ? `${where}: ${problems.join(', ')}` : null
 }
 
 // Click the history row of the first canned run `predicate` matches and wait for its detail view
